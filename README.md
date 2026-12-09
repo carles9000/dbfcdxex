@@ -91,7 +91,9 @@ All samples are in `samples/`. Each one is self-contained.
 
 Requirements:
 - [Harbour](https://harbour.github.io/) (`c:\harbour`)
-- Visual Studio 2022 Community (MSVC64)
+   - MSVC64 (Windows)  
+   - MINGW64 (Windows)  
+   - GCC (Linux) 
 
 ---
 
