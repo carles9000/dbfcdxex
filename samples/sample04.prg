@@ -1,14 +1,14 @@
-﻿/*
- * sample04.prg  -  Diagnostics: CDXEX_Info() and CDXEX_IsTableEncrypted()
- *
- * Demonstrates:
- *   - CDXEX_IsTableEncrypted() reads byte 28 of the DBF header from the
- *     current work area -- requires an active USE (any RDD works).
- *   - CDXEX_Info() returns a diagnostic string from the active DBFCDXEX area.
- *   - Calling CDXEX_Info() without an active DBFCDXEX area returns a safe message.
- *
- * Build:   go_04.bat
- */
+﻿/*-----------------------------------------------------------
+  File ......: sample04.prg
+  Author.....: Charly 9000
+  Created....: 2026-12-07
+  Modified...: 2026-12-09
+  Version....: 1.0.0
+  Description: Diagnostics demo: CDXEX_Info() and CDXEX_IsTableEncrypted().
+               Shows how to query encryption state from the active work area
+               and from a file path without opening a work area.
+  Usage      : go_msvc64 sample04
+ -----------------------------------------------------------*/
 
 REQUEST DBFCDXEX, DBFCDX, DBFFPT
 REQUEST FIELDGET, FIELDPUT
@@ -46,13 +46,13 @@ PROCEDURE Main()
 
 
    /* Encrypt the table */
-   DbfcdxexSetup( DB_ENGINE, DB_PASS )
+   DbfcdxexSetup( DB_PASS )
    USE ( cFile ) VIA "DBFCDXEX" EXCLUSIVE NEW
    CDXEX_EncryptTable()
    USE
 
    /* Open as DBFCDXEX -- full Info available */
-   DbfcdxexSetup( DB_ENGINE, DB_PASS )
+   DbfcdxexSetup( DB_PASS )
    USE ( cFile ) VIA "DBFCDXEX" SHARED NEW
    ? "--- State: encrypted table, DBFCDXEX area open ---"
    ? "IsTableEncrypted:", CDXEX_IsTableEncrypted()

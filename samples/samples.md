@@ -1,175 +1,196 @@
-# 🧪 DBFCDXEX Samples 
+# DBFCDXEX Samples
 
-All samples share the same database structure and password so you can follow
-the progression from start to finish.  Each sample is self-contained: it
-creates the data it needs, so you can run any one independently.
+All samples share the same base structure and password for samples 01-08.
+Each sample is self-contained and creates the data it needs.
 
-| Constant   | Value        |
-|------------|--------------|
-| Engine     | `aes256`     |
-| Password   | `Secreto123` |
-| Table      | `clientes.dbf` |
-| Fields     | ID (N,4), NOMBRE (C,30), IMPORTE (N,9,2) |
+**Build & run any sample:**
+- Windows MSVC64: `go_msvc64 sampleXX`
+- Windows MinGW64: `go_mingw64 sampleXX`
+- Linux/WSL: `./go_gcc.sh sampleXX`
 
----
-
-## 👉 sample01 - Encrypt a plain DBF table
-
-**Build & run:** `go_01.bat`
-
-What it does:
-1. Creates a plain `clientes.dbf` with 3 records using the standard DBFCDX driver.
-2. Calls `DbfcdxexSetup()` to choose the engine and password.
-3. Opens the table via DBFCDXEX and calls `CDXEX_EncryptTable()` to encrypt all
-   records in-place.
-4. Shows `CDXEX_Info()` before and after encryption.
-5. Verifies the on-disk encryption marker with `CDXEX_IsTableEncrypted()`.
-
-After this sample, `clientes.dbf` is encrypted on disk.
-The CDX index is removed by `EncryptTable` (it must be rebuilt before seeking).
+To pass arguments: on Windows build first (`go_msvc64 sampleXX`) then run `sampleXX.exe [args]`; on Linux `./go_gcc.sh sampleXX [args]`.
 
 ---
 
-## 👉 sample02 - Transparent read / write on an encrypted table
+## sample01 - Encrypt a plain DBF table
 
-**Build & run:** `go_02.bat`
+**Build & run:** `go_msvc64 sample01`
 
-What it does:
-1. Ensures `clientes.dbf` is encrypted (encrypts it automatically if needed).
-2. Opens via DBFCDXEX exclusive and rebuilds the CDX index with `INDEX ON`.
-3. Opens via DBFCDXEX shared, reads all records — decryption is transparent
-   to the application code.
-4. Appends a fourth record ("Joan Soler") and commits — encryption is
-   transparent on write too.
-5. Uses `DBSEEK` to find the new record via the encrypted CDX, proving that
-   index operations work correctly on encrypted data.
+1. Creates a plain `clientes.dbf` via DBFCDX.
+2. Opens via DBFCDXEX and calls `CDXEX_EncryptTable()` to encrypt in-place.
+3. Verifies the on-disk marker with `CDXEX_IsTableEncrypted()`.
+
+Leaves `clientes.dbf` encrypted. Run sample02 next.
 
 ---
 
-## 👉 sample03 - Decrypt a table back to plain DBF
+## sample02 - Transparent read/write on an encrypted table
 
-**Build & run:** `go_03.bat`
+**Build & run:** `go_msvc64 sample02`
 
-What it does:
-1. Ensures `clientes.dbf` is encrypted.
-2. Opens via DBFCDXEX and calls `CDXEX_DecryptTable()`.
-   - Decrypts all records in-place.
-   - Removes the CDX index.
-   - Clears the encryption marker in the DBF header.
-3. Shows `CDXEX_Info()` before and after decryption.
-4. Re-opens the table as plain DBFCDX (no password, no DBFCDXEX) and
-   reads all records to confirm the data is back to plaintext.
-
-After this sample the file is a normal DBF readable by any driver.
+1. Ensures `clientes.dbf` is encrypted (auto-encrypts if needed).
+2. Rebuilds the CDX index with `INDEX ON`.
+3. Reads all records (decryption transparent), appends a new one (encryption transparent).
+4. Seeks via CDX to verify index operations work on encrypted data.
 
 ---
 
-## 👉 sample04 - Diagnostics: CDXEX_Info() and CDXEX_IsTableEncrypted()
+## sample03 - Decrypt a table back to plain DBF
 
-**Build & run:** `go_04.bat`
+**Build & run:** `go_msvc64 sample03`
 
-What it does:
-Walks through four states and shows what the diagnostic functions return in
-each one:
+1. Opens encrypted table via DBFCDXEX, calls `CDXEX_DecryptTable()`.
+2. Re-opens as plain DBFCDX (no password) and reads all records.
 
-| State                                    | IsTableEncrypted | Info()                        |
-|------------------------------------------|------------------|-------------------------------|
-| Plain table, opened as DBFCDX            | `.F.`            | "No DBFCDXEX area selected"   |
-| Encrypted table, opened as DBFCDXEX      | `.T.`            | full engine/key/records info  |
-| Encrypted table, opened as plain DBFCDX  | `.T.`            | "No DBFCDXEX area selected"   |
-
-> `CDXEX_IsTableEncrypted()` always requires an open work area.
-
-Key points:
-- `CDXEX_IsTableEncrypted()` reads byte 28 of the DBF header from the
-  **currently open work area**.  It requires an active `USE` — any RDD works
-  (DBFCDX, DBFCDXEX).  There is no filename-parameter version; always open
-  the table first.
-- Opening an encrypted table as plain DBFCDX is legal but data will appear
-  garbled — always check `IsTableEncrypted()` before choosing the RDD.
+Leaves `clientes.dbf` as a normal DBF readable by any driver.
 
 ---
 
-## 👉 sample05 - ADS-equivalent pattern
+## sample04 - Diagnostics: CDXEX_Info() and CDXEX_IsTableEncrypted()
 
-**Build & run:** `go_05.bat`
+**Build & run:** `go_msvc64 sample04`
 
-What it does:
-Shows a 1:1 port from the Advantage Database Server (ADS) encryption API
-to the DBFCDXEX API.  Intended for teams migrating existing ADS code.
+Shows what the diagnostic functions return across three states:
 
-| ADS call                   | DBFCDXEX equivalent                          |
-|----------------------------|----------------------------------------------|
-| `AdsSetPassword("pwd")`    | `DbfcdxexSetup("aes256","pwd")`              |
-| `USE file VIA "ADS"`       | `USE file VIA "DBFCDXEX"`                    |
-| `AdsIsTableEncrypted()`    | `CDXEX_IsTableEncrypted()`                   |
-| `AdsEncryptTable()`        | `CDXEX_EncryptTable()`                       |
-| `AdsDecryptTable()`        | `CDXEX_DecryptTable()`                       |
-
-The sample creates a fresh plain table, then follows the exact ADS pattern
-to check-and-encrypt.
+| State | IsTableEncrypted | Info() |
+|---|---|---|
+| Plain table, opened as DBFCDX | `.F.` | "No DBFCDXEX area selected" |
+| Encrypted, opened as DBFCDXEX | `.T.` | engine/key/records info |
+| Encrypted, opened as plain DBFCDX | `.T.` | "No DBFCDXEX area selected" |
 
 ---
 
-## 👉sample06 - Engine selection: dummy / rot13 / aes256
+## sample05 - ADS-equivalent pattern
 
-**Build & run:** `go_06.bat`
+**Build & run:** `go_msvc64 sample05`
 
-What it does:
-Creates the same single-field table three times, once with each available
-engine, and verifies the round-trip (encrypt → read back):
+1:1 mapping from ADS encryption API to DBFCDXEX. For teams migrating from ADS.
 
-| Engine  | Description                                          | Use case          |
-|---------|------------------------------------------------------|-------------------|
-| `dummy` | XOR with first key byte                              | Testing only      |
-| `rot13` | ROT-13 for A–Z / a–z (self-inverse)                  | Demo / learning   |
-| `aes256`| AES-256-CTR via Windows BCrypt API                   | Production        |
-
-All three engines share the same `DbfcdxexSetup()` / `CDXEX_EncryptTable()`
-API — switching engine requires only changing the first argument of `DbfcdxexSetup`.
+| ADS | DBFCDXEX |
+|---|---|
+| `AdsSetPassword("pwd")` | `DbfcdxexSetup("pwd")` |
+| `USE file VIA "ADS"` | `USE file VIA "DBFCDXEX"` |
+| `AdsIsTableEncrypted()` | `CDXEX_IsTableEncrypted()` |
+| `AdsEncryptTable()` | `CDXEX_EncryptTable()` |
+| `AdsDecryptTable()` | `CDXEX_DecryptTable()` |
 
 ---
 
-## 👉 sample07 - Wrong password: security verification  *(new)*
+## sample06 - removed in v1.0
 
-**Build & run:** `go_07.bat`
-
-What it does:
-Demonstrates the security property of the encryption:
-
-1. Creates and encrypts `clientes.dbf` with the correct password (`Secreto123`).
-2. Opens with the **correct** password → all records display clearly.
-3. Opens with a **wrong** password (`WrongPass99`) → records display as garbage.
-
-Important notes shown by the sample:
-- DBFCDXEX uses **unauthenticated encryption** (AES-256-CTR without a MAC).
-  A wrong password does **not** raise an error — it silently returns garbage.
-- Applications must call `CDXEX_IsTableEncrypted()` before opening and must
-  ensure the password is correct through their own application logic.
-- Seeking via an encrypted CDX with the wrong key produces undefined results
-  (the CDX is not opened in this sample for that reason).
+Demonstrated engine selection across `dummy`, `rot13`, `aes256`. The
+proof-of-concept engines were removed; DBFCDXEX now exposes `aes256` only.
 
 ---
 
-## 👉 rddtest - Full RDD test suite (106 tests)
+## sample07 - Wrong password detection (ADS-like)
 
-> This is one of the most important tests because it is the one used in Harbour itself to test the RDD and it was created by Przemyslaw Czerpak.
+**Build & run:** `go_msvc64 sample07`
 
-**Build & run:** `go_rddtest.bat`
+1. Creates and encrypts `clientes.dbf`.
+2. Opens with correct password → records clear.
+3. Opens with wrong password → `EG_OPEN 2009 "Invalid password"` raised.
 
-What it does:
-Runs the complete regression suite against the DBFCDXEX driver.  Mirrors
-the structure of the Harbour core `cdxcl52.prg` test battery but adapted
-for encrypted tables.
+DBFCDXEX_OPEN decrypts the deletion flag of the first few records as a
+probe; refuses to open if no valid flag is found.
 
-Test sections:
-1. **Navigation** - GOTO, SKIP, BOF, EOF on empty and populated tables.
-2. **Index operations** - ascending and descending CDX tags, ORDSETFOCUS.
-3. **SEEK** - exact, soft-seek, last-duplicate on numeric and character keys.
-4. **Delete / Recall** - DBDELETE, DBRECALL, SET DELETE ON/OFF.
-5. **Encryption verification** - re-opens the same table as plain DBFCDX
-   and confirms that raw field bytes differ from the decrypted values,
-   proving data is actually encrypted on disk.
+---
 
-Expected output: `106 tests, 0 errors`.
+## sample08 - All field types + size comparison plain vs encrypted
 
+**Build & run:** `go_msvc64 sample08`
+
+1. Creates `data/emp_plain.dbf` with all common types (C, N, D, L, M), 100 records.
+2. Copies to `data/emp_enc.dbf` and encrypts in-place.
+3. Verifies **encrypted size == plain size** (AES-CTR does not inflate storage).
+4. Reads back record 50 for round-trip integrity check.
+
+---
+
+## sample09 - CDXEX_IsOurSign() smoke test
+
+**Build & run:** `go_msvc64 sample09`
+
+Distinguishes our encrypted tables from plain DBF and from tables that
+have the ADS marker but not our salt. Covers 3 cases: plain, ours, ADS-like.
+
+---
+
+## sample10 - CDXEX_Check() smoke test
+
+**Build & run:** `go_msvc64 sample10`
+
+Covers level 1 (structural) and level 2 (crypto probe) over plain,
+encrypted, truncated, and wrong-password scenarios.
+
+---
+
+## sample11 - COPY TO / SORT TO encrypted->encrypted regression
+
+**Build & run:** `go_msvc64 sample11`
+
+Regression for audit v4b t17/t21/t26. Verifies that COPY TO and SORT TO
+between two encrypted tables do not double-encrypt via the DBTF_PUTREC
+fast-path. Expected: `5 total | 5 passed | 0 failed`.
+
+---
+
+## sample12 - Defensive error regression (fase 4)
+
+**Build & run:** `go_msvc64 sample12`
+
+Each test case was previously silent (data corruption or clear-leak) and
+is now expected to raise a Harbour error. Covers PACK on encrypted, COPY TO
+plain destination, bad password detection, etc.
+Expected: `7 total | 7 passed | 0 failed`.
+
+---
+
+## sample13 - Baseline benchmark: plain DBFCDX vs DBFCDXEX
+
+**Build & run:** `go_msvc64 sample13`
+
+Measures open, sequential read, 20k seeks, 50k updates for plain DBFCDX
+and DBFCDXEX side-by-side. Use to track performance overhead per version.
+
+---
+
+## sample14 - End-to-end benchmark v1.0
+
+**Build & run:** `go_msvc64 sample14` (default N=100 000)
+Custom record count: build first, then `sample14.exe [N]`
+
+Measures every public operation (open, read, seek, append, update, copy,
+index) over a mixed-type table, reporting ms and MB/s. Table lives in
+`data/bench_all.dbf`.
+
+---
+
+## sample15 - Multi-process concurrency battery (6 scenarios)
+
+**Build & run:** `go_msvc64 sample15` (default K=1, stress: `sample15.exe main 100`)
+
+| Scenario | Description |
+|---|---|
+| s1 | Shared reads (smoke) |
+| s2 | Concurrent appends with RLOCK |
+| s3 | RLOCK respect across processes |
+| s4 | Password probe under concurrent write |
+| s5 | Key-state convivence (good/bad/no password) |
+| s6 | CDX under concurrent appends + reopen assert |
+
+Expected: `3 + K*3 total | all passed | 0 failed`.
+Verifies the 0x16 marker fix: s2/s6 were failing ~4% (native) / ~16%
+(Wine) before the fix.
+
+---
+
+## rddtest - Full RDD test suite (106 tests)
+
+**Build & run:** `go_msvc64 rddtest`
+
+Complete regression suite against DBFCDXEX, based on Harbour core
+`cdxcl52.prg` by Przemyslaw Czerpak. Covers navigation, index ops,
+SEEK, delete/recall, and encryption verification.
+
+Expected: `106 tests, 0 errors`.

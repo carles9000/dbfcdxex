@@ -1,19 +1,15 @@
-/*
- * sample05.prg  -  ADS-equivalent pattern ported to DBFCDXEX
- *
- * Shows a 1:1 mapping from ADS (Advantage Database Server) encryption API
- * to the DBFCDXEX API.  Useful for projects migrating from ADS.
- *
- *   ADS original                        DBFCDXEX equivalent
- *   --------------------------------    -----------------------------------
- *   AdsSetPassword("Secreto123")        DbfcdxexSetup("aes256","Secreto123")
- *   USE file VIA "ADS" EXCLUSIVE        USE file VIA "DBFCDXEX" EXCLUSIVE
- *   AdsIsTableEncrypted()               CDXEX_IsTableEncrypted()
- *   AdsEncryptTable()                   CDXEX_EncryptTable()
- *   AdsDecryptTable()                   CDXEX_DecryptTable()
- *
- * Build:   go_05.bat
- */
+/*-----------------------------------------------------------
+  File ......: sample05.prg
+  Author.....: Charly 9000
+  Created....: 2026-12-07
+  Modified...: 2026-12-09
+  Version....: 1.0.0
+  Description: ADS-equivalent pattern ported to DBFCDXEX. Shows a 1:1
+               mapping from ADS encryption API (AdsSetPassword,
+               AdsEncryptTable, AdsDecryptTable) to the DBFCDXEX API.
+               Useful for projects migrating from ADS.
+  Usage      : go_msvc64 sample05
+ -----------------------------------------------------------*/
 
 REQUEST DBFCDXEX, DBFCDX, DBFFPT
 REQUEST FIELDGET, FIELDPUT
@@ -53,7 +49,7 @@ PROCEDURE Main()
     *   ENDIF
     */
 
-   DbfcdxexSetup( DB_ENGINE, DB_PASS )
+   DbfcdxexSetup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    IF ! CDXEX_IsTableEncrypted()
       IF CDXEX_EncryptTable()

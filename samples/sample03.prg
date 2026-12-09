@@ -1,14 +1,15 @@
-﻿/*
- * sample03.prg  -  Decrypt an encrypted table back to plain DBF
- *
- * Workflow:
- *   1. Open the encrypted table via DBFCDXEX
- *   2. Call CDXEX_DecryptTable() -- decrypts in-place, removes CDX, clears marker
- *   3. Re-open as plain DBFCDX (no password needed) and verify all records
- *
- * Build:   go_03.bat
- * Next:    sample04 (diagnostics / CDXEX_Info)
- */
+﻿/*-----------------------------------------------------------
+  File ......: sample03.prg
+  Author.....: Charly 9000
+  Created....: 2026-12-07
+  Modified...: 2026-12-09
+  Version....: 1.0.0
+  Description: Decrypt an encrypted table back to plain DBF using
+               CDXEX_DecryptTable(). Re-opens as plain DBFCDX after
+               and verifies all records are readable without password.
+  Usage      : go_msvc64 sample03
+  Notes      : Run sample02 first. Leaves clientes.dbf as plain DBF.
+ -----------------------------------------------------------*/
 
 REQUEST DBFCDXEX, DBFCDX, DBFFPT
 REQUEST FIELDGET, FIELDPUT
@@ -32,7 +33,7 @@ STATIC PROCEDURE EnsureEncrypted()
       USE
    ENDIF
    IF ! CDXEX_IsTableEncrypted( DB_FILE )
-      DbfcdxexSetup( DB_ENGINE, DB_PASS )
+      DbfcdxexSetup( DB_PASS )
       USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
       CDXEX_EncryptTable()
       USE
@@ -48,7 +49,7 @@ PROCEDURE Main()
    ? "IsEncrypted (before):", CDXEX_IsTableEncrypted( DB_FILE )
 
    /* Step 1 + 2: open via DBFCDXEX and decrypt */
-   DbfcdxexSetup( DB_ENGINE, DB_PASS )
+   DbfcdxexSetup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
 
    ? "Info (before decrypt):", CDXEX_Info()

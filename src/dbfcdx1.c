@@ -120,8 +120,6 @@ static int hb_cdxPageRootSplit( LPCDXPAGE pPage );
 /* free create index structure */
 static void hb_cdxSortFree( LPCDXSORTINFO pSort );
 
-static HB_USHORT s_uiRddId = ( HB_USHORT ) -1;
-
 static RDDFUNCS cdxSuper;
 
 
@@ -3013,7 +3011,7 @@ static int hb_cdxPageKeyLeafBalance( LPCDXPAGE pPage, int iChildRet )
 
 static int hb_cdxPageKeyIntBalance( LPCDXPAGE pPage, int iChildRet )
 {
-   LPCDXPAGE childs[ CDX_BALANCE_INTPAGES + 2 ], lpTmpPage;
+   LPCDXPAGE childs[ CDX_BALANCE_INTPAGES + 2 ] = { NULL }, lpTmpPage = NULL;
    int iFirstKey, iBlncKeys = CDX_BALANCE_INTPAGES;
    int iLen = pPage->TagParent->uiLen + 8, iKeys = 0, iNeedKeys,
        iMin = pPage->TagParent->MaxKeys, iMax = 0, iDiv;
@@ -10034,6 +10032,7 @@ HB_FUNC_STATIC( _GETFUNCTABLE )
    puiCount = ( HB_USHORT * ) hb_parptr( 1 );
    pTable = ( RDDFUNCS * ) hb_parptr( 2 );
    uiRddId = ( HB_USHORT ) hb_parni( 4 );
+   HB_SYMBOL_UNUSED( uiRddId );
    puiSuperRddId = ( HB_USHORT * ) hb_parptr( 5 );
 
    HB_TRACE( HB_TR_DEBUG, ( HB_CDXRDD "_GETFUNCTABLE(%p, %p)", ( void * ) puiCount, ( void * ) pTable ) );
@@ -10049,14 +10048,6 @@ HB_FUNC_STATIC( _GETFUNCTABLE )
          errCode = hb_rddInheritEx( pTable, &cdxTable, &cdxSuper, "DBFDBT", puiSuperRddId );
       if( errCode != HB_SUCCESS )
          errCode = hb_rddInheritEx( pTable, &cdxTable, &cdxSuper, "DBF", puiSuperRddId );
-      if( errCode == HB_SUCCESS )
-      {
-         /*
-          * we successfully register our RDD so now we can initialize it
-          * You may think that this place is RDD init statement, Druzus
-          */
-         s_uiRddId = uiRddId;
-      }
       hb_retni( errCode );
    }
    else

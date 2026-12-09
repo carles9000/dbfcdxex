@@ -38,9 +38,8 @@ REQUEST DBFCDX, DBFCDXEX, DBFFPT
 field FSTR, FNUM
 
 /* -----------------------------------------------------------------------
-   Crypto settings (change here to test other engines / passwords)
+   Crypto settings (change the password here to re-run with another key)
    ----------------------------------------------------------------------- */
-static s_cEngine := "aes256"
 static s_cPass   := "1234"
 
 /* Counters */
@@ -69,7 +68,7 @@ static function test_init()
    ferase( "./" + _DBNAME + ".fpt" )
 
    ? "RDD   : DBFCDXEX"
-   ? "Engine: " + s_cEngine + "  Pass: " + s_cPass
+   ? "Engine: aes256  Pass: " + s_cPass
    ? "Creating encrypted database..."
 
    xsetup()
@@ -97,7 +96,7 @@ return nil
    xsetup  -  injects crypto state before open / create
    ----------------------------------------------------------------------- */
 static function xsetup()
-   DbfcdxexSetup( s_cEngine, s_cPass )
+   DbfcdxexSetup( s_cPass )
 return nil
 
 /* -----------------------------------------------------------------------

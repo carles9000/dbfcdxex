@@ -1,17 +1,16 @@
-﻿/*
- * sample02.prg  -  Transparent read/write on an encrypted table
- *
- * Workflow:
- *   1. Expects clientes.dbf already encrypted (run sample01 first,
- *      or the sample encrypts it automatically)
- *   2. Rebuild the CDX index (EncryptTable removes it)
- *   3. Read all records -- decryption is transparent
- *   4. Append a new record -- encryption is transparent
- *   5. Seek via index to verify CDX works on encrypted data
- *
- * Build:   go_02.bat
- * Next:    sample03 (decrypt the table back to plain)
- */
+﻿/*-----------------------------------------------------------
+  File ......: sample02.prg
+  Author.....: Charly 9000
+  Created....: 2026-12-07
+  Modified...: 2026-12-09
+  Version....: 1.0.0
+  Description: Transparent read/write on an encrypted table. Expects
+               clientes.dbf already encrypted (run sample01 first).
+               Rebuilds CDX, reads all records, appends a new one,
+               seeks via index -- all transparent to application code.
+  Usage      : go_msvc64 sample02
+  Notes      : Run sample01 first; run sample03 after to decrypt.
+ -----------------------------------------------------------*/
 
 REQUEST DBFCDXEX, DBFCDX, DBFFPT
 REQUEST FIELDGET, FIELDPUT
@@ -36,7 +35,7 @@ STATIC PROCEDURE EnsureEncrypted()
       USE
    ENDIF
    IF ! CDXEX_IsTableEncrypted( DB_FILE )
-      DbfcdxexSetup( DB_ENGINE, DB_PASS )
+      DbfcdxexSetup( DB_PASS )
       USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
       CDXEX_EncryptTable()
       USE
@@ -50,13 +49,13 @@ PROCEDURE Main()
    EnsureEncrypted()
 
    /* Step 1: rebuild CDX (EncryptTable removes it) */
-   DbfcdxexSetup( DB_ENGINE, DB_PASS )
+   DbfcdxexSetup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    INDEX ON FIELDGET( 2 ) TO ( DB_CDX )
    USE
 
    /* Step 2: open shared and read all records */
-   DbfcdxexSetup( DB_ENGINE, DB_PASS )
+   DbfcdxexSetup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" SHARED NEW
    SET ORDER TO 1
 
@@ -70,7 +69,7 @@ PROCEDURE Main()
    USE
 
    /* Step 3: append a record and verify via SEEK */
-   DbfcdxexSetup( DB_ENGINE, DB_PASS )
+   DbfcdxexSetup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    SET ORDER TO 1
    dbAppend()

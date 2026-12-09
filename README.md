@@ -23,91 +23,65 @@ Experience shows that the code of complex and specialized systems - internal asp
 
 ---
 
-## ⚙️ How It Works
 
-### Encryption architecture
-
-DBFCDXEX hooks three layers of the DBFCDX I/O path:
-
-| Layer  | Hook point                       | Nonce scheme                          |
-|--------|----------------------------------|---------------------------------------|
-| DBF    | `hb_cdxexWriteDBF / ReadDBF`     | `0x100000000 + recno`                 |
-| CDX    | `CDXEX_PAGE_ENCRYPT/DECRYPT`     | `ulPage` (CDX page offset)            |
-| FPT    | `hb_cdxexWriteFPT / ReadFPT`     | `0x200000000 + (recno<<16) + field`   |
-
-Every record, index page, and memo block gets its own nonce, so identical
-plaintext produces different ciphertext in different positions.
-
-### Pluggable engine interface
-
-Encryption is not hard-coded.  Each engine implements three callbacks:
-
-```c
-typedef struct
-{
-   const char * szName;
-   void ( * fn_derive  )( const char * pwd, HB_BYTE key[32] );
-   void ( * fn_encrypt )( const HB_BYTE key[32], HB_U64 nonce,
-                          HB_BYTE * buf, HB_SIZE len );
-   void ( * fn_decrypt )( const HB_BYTE key[32], HB_U64 nonce,
-                          const HB_BYTE * in, HB_BYTE * out, HB_SIZE len );
-} HB_CDXEX_ENGINE;
-```
-
-Three engines are included:
-
-| Engine   | Algorithm                        | Use case              |
-|----------|----------------------------------|-----------------------|
-| `aes256` | AES-256-CTR via Windows BCrypt   | Production            |
-| `dummy`  | XOR with first key byte          | Testing / debugging   |
-| `rot13`  | ROT-13 on A–Z / a–z (self-inverse) | Learning / demo     |
-
-Switching engines requires only changing the first argument of `DbfcdxexSetup()`.
-To add a custom engine, implement the three callbacks and register the struct.
-
-### Encryption marker
-
-Byte 28 of the DBF header stores the value `0xCE` when the file is encrypted.
-`CDXEX_IsTableEncrypted()` reads this byte (from an open work area or directly
-from a file path) so applications can detect the state before choosing a driver.
-
----
 
 ## 🔧 Harbour API
 
 ```harbour
-DbfcdxexSetup( "aes256", "MyPassword" )  // select engine + password (thread-local)
-USE myfile VIA "DBFCDXEX" EXCLUSIVE NEW  // open encrypted table
+// Setup password (call before USE or dbCreate)
+DbfcdxexSetup( "MyPassword" )
 
-CDXEX_EncryptTable()        // encrypt all records in-place
-CDXEX_DecryptTable()        // decrypt all records in-place
-CDXEX_IsTableEncrypted()    // .T. / .F. -- reads byte 28
-CDXEX_Info()                // diagnostic string: engine, key state, record count
+// Open / create encrypted table
+USE myfile VIA "DBFCDXEX" SHARED
+USE myfile VIA "DBFCDXEX" EXCLUSIVE NEW PASSWORD "MyPsw@123"
+
+// Convert existing tables
+CDXEX_EncryptTable()           // encrypt plain table in-place (EXCLUSIVE)
+CDXEX_DecryptTable()           // decrypt back to plain DBF (EXCLUSIVE)
+
+// Query / diagnostic
+CDXEX_IsTableEncrypted()       // .T. / .F. — reads on-disk marker
+CDXEX_IsOurSign()              // .T. if encrypted by DBFCDXEX (marker + salt)
+CDXEX_Check( cFile, nLevel )   // integrity check: level 1=structural, 2=crypto probe
+CDXEX_Info()                   // diagnostic string: engine, key state, record count
 ```
+
+| Error code | Meaning |
+|---|---|
+| 2009 | Invalid password (deletion-flag probe failed at open) |
+| 2010 | PACK not supported on encrypted table |
+| 2011 | COPY TO / APPEND FROM would leak plaintext |
+| 2012 | SORT TO would leak plaintext |
+| 2013 | Non-string memo value on encrypted table |
 
 ---
 
 ## 🧪 Samples
 
-All samples are in the `samples/` folder.  Each one is self-contained and
-creates its own data.  Build with `hbmk2` + MSVC64 (`go_NN.bat`), or build
-all at once with `build_all.ps1`.
+All samples are in `samples/`. Each one is self-contained.
+**Build & run:** `go sampleXX` (Windows, MSVC64), `go_mingw64 sampleXX` (Windows, mingw64) or `./go_gcc.sh sampleXX` (Linux/WSL). To pass arguments on Linux/WSL: `./go_gcc.sh sampleXX [args]`. On Windows, build with `go sampleXX` and then run the exe directly: `sampleXX [args]`.
 
-| Sample           | bat file          | What it demonstrates |
-|------------------|-------------------|----------------------|
-| `sample01`       | `go_01.bat`       | Encrypt a plain DBF table in-place with `CDXEX_EncryptTable()` |
-| `sample02`       | `go_02.bat`       | Transparent read, write, and DBSEEK on an encrypted table |
-| `sample03`       | `go_03.bat`       | Decrypt back to plain DBF with `CDXEX_DecryptTable()` |
-| `sample04`       | `go_04.bat`       | Diagnostics: `CDXEX_Info()` and `CDXEX_IsTableEncrypted()` across all states |
-| `sample05`       | `go_05.bat`       | ADS (Advantage Database Server) API migration guide |
-| `sample06`       | `go_06.bat`       | Engine selection: dummy / rot13 / aes256 side-by-side |
-| `sample07`       | `go_07.bat`       | Wrong-password security test: AES-CTR returns garbage, not an error |
-| `rddtest`        | `go_rddtest.bat`  | Full regression suite -  106 tests, 0 errors |
-
+| Sample | What it demonstrates |
+|--------|----------------------|
+| `sample01` | Encrypt a plain DBF table in-place with `CDXEX_EncryptTable()` |
+| `sample02` | Transparent read, write, and DBSEEK on an encrypted table |
+| `sample03` | Decrypt back to plain DBF with `CDXEX_DecryptTable()` |
+| `sample04` | Diagnostics: `CDXEX_Info()` and `CDXEX_IsTableEncrypted()` |
+| `sample05` | ADS (Advantage Database Server) API migration guide |
+| `sample07` | Wrong-password detection: error 2009 raised at open (ADS-like) |
+| `sample08` | All field types (C/N/D/L/M) + encrypted size == plain size |
+| `sample09` | `CDXEX_IsOurSign()` — distinguish our tables from plain or ADS |
+| `sample10` | `CDXEX_Check()` — structural and crypto integrity probe |
+| `sample11` | COPY TO / SORT TO encrypted→encrypted regression (audit v4b) |
+| `sample12` | Defensive error regression: PACK, COPY plain, bad password, etc. |
+| `sample13` | Benchmark baseline: plain DBFCDX vs DBFCDXEX |
+| `sample14` | End-to-end benchmark v1.0. Arg `[N]`, default 100 000 |
+| `sample15` | Multi-process concurrency battery. 6 scenarios exercising concurrent appends, RLOCK, password probe under write, and CDX integrity under concurrent index writes. Stress-tested at **K=100** (303 checks) on both MSVC64 and Wine with 0 failures. Validates the 2026-12-09 marker fix (pre-fix failure rate: ~4% native, ~16% Wine).| 
+| `rddtest`  | Full regression suite: 106 tests, 0 errors |
 
 ### 🔔 rddtest in detail
 
-**rddtest** is a special test found with the Harbour distribution that adapts Harbour's cdxcl52.prg test suite to run against DBFCDXEX. It covers navigation, index operations, SEEK (exact/soft-seek/last duplicate), DELETE/RECALL, and a section dedicated to encryption verification that reopens the table as unencrypted DBFCDX and confirms that the raw bytes differ from the decrypted values, proving that the data is indeed encrypted on disk.
+**rddtest** adapts Harbour's `cdxcl52.prg` test suite (by Przemysław Czerpak) to run against DBFCDXEX. Covers navigation, index operations, SEEK (exact/soft-seek/last duplicate), DELETE/RECALL, and a dedicated encryption-verification section that reopens the table as plain DBFCDX and confirms the raw bytes differ from the decrypted values.
 
 **Result: 106 tests, 0 errors.**
 
@@ -121,27 +95,6 @@ Requirements:
 
 ---
 
-## ⚠️ Disclaimer
-
-DBFCDXEX is free software provided **as-is**, without warranty of any kind.
-
-It passes a 106-test regression suite and has been validated against the
-standard Harbour DBFCDX test battery.  However, encryption is a critical
-security component.  **We take no responsibility for any data loss, data
-corruption, security breach, or other damage** arising from the use of this
-software in any context.
-
-In particular:
-- AES-256-CTR as implemented here is **unauthenticated** (no MAC/HMAC).
-  A wrong password returns garbage data silently — it does not raise an error.
-- Key management (password storage, rotation) is entirely the application's
-  responsibility.
-- This software has not been audited by a cryptographer or security professional.
-
-Use at your own risk.
-
----
-
 ## 💬 "Yesterday, we were building worlds; today, we’re just supervising their creation." 
 
 What started as a simple experiment to see where AI is at has ended up blurring my entire identity as a coder. Honestly, it’s a trip—seeing the lifework of legends like Bruno Cantero, Horacio Roldan, and Przemysław swallowed up and outdone by a system in just a few hours. It gives you this inevitable sense of vertigo.
@@ -150,7 +103,6 @@ What started as a simple experiment to see where AI is at has ended up blurring 
 
 ## 📝 [One day's story...](https://httpd2.blogspot.com/2026/04/y-llego-el-dia-claude-code.html)
 
---- 
 
 <h1 style="display: flex; align-items: center;">
   <img src="https://raw.githubusercontent.com/carles9000/carles9000.github.io/main/images/harbour.png" height="90" style="margin-right: 10px;">

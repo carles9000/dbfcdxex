@@ -1,15 +1,15 @@
-﻿/*
- * sample01.prg  -  Encrypt a plain DBF table
- *
- * Workflow:
- *   1. Create a plain table (DBFCDX, no encryption)
- *   2. Setup engine + password
- *   3. Open via DBFCDXEX and call CDXEX_EncryptTable()
- *   4. Verify the on-disk marker with CDXEX_IsTableEncrypted()
- *
- * Build:   go_01.bat
- * Next:    sample02 (read the encrypted table transparently)
- */
+﻿/*-----------------------------------------------------------
+  File ......: sample01.prg
+  Author.....: Charly 9000
+  Created....: 2026-12-07
+  Modified...: 2026-12-09
+  Version....: 1.0.0
+  Description: Encrypt a plain DBF table in-place using CDXEX_EncryptTable().
+               Creates a plain table via DBFCDX, opens it via DBFCDXEX and
+               calls CDXEX_EncryptTable(). Verifies the on-disk marker.
+  Usage      : go_msvc64 sample01
+  Notes      : Leaves clientes.dbf encrypted. Run sample02 next.
+ -----------------------------------------------------------*/
 
 REQUEST DBFCDXEX, DBFCDX, DBFFPT
 REQUEST FIELDGET, FIELDPUT
@@ -45,7 +45,7 @@ PROCEDURE Main()
    USE
 
    /* Step 2 + 3: open via DBFCDXEX and encrypt */
-   DbfcdxexSetup( DB_ENGINE, DB_PASS )
+   DbfcdxexSetup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
 
    ? "Info (before encrypt):", CDXEX_Info()

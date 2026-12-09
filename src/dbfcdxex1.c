@@ -7,9 +7,18 @@
  * Architecture:
  *   - Includes dbfcdx1.c with HB_CDXEX defined, activating CDX page hooks
  *   - Overrides structSize / newArea / open / create / close in the RDD table
- *   - DBF record + FPT memo encryption is delegated to the Harbour SIX layer
- *     (bCryptType = DB_CRYPT_SIX) using the first 8 bytes of the derived key
+ *   - DBF records are encrypted in putRec via HB_CDXEX_ENCRYPT (AES-CTR +
+ *     per-file salt XOR on the nonce); nonce = recno-based, derived from
+ *     file position
+ *   - FPT memo *string* values are encrypted in putValue before delegating
+ *     to the parent writer; non-string memos (array/date/numeric) are
+ *     rejected with EG_UNSUPPORTED (Fase 4 defensive)
  *   - CDX index pages are encrypted via CDXEX_PAGE_ENCRYPT/DECRYPT macros
+ *   - Key derivation: HMAC-SHA256(password, 10B random salt) via BCrypt
+ *   - On-disk marker: salt at header bytes 0x0C..0x15, encrypted flag =
+ *     bit 0x02 at byte 0x16 (reserved zone the parent dbf1.c never regenerates;
+ *     old tables with marker at byte 0x1C are still accepted at open time and
+ *     migrated in-place on the first header write).
  *
  * Usage (Harbour):
  *   DbfcdxexSetup( 'aes256', 'mypassword' )
@@ -67,15 +76,32 @@
 #include "hbapifs.h"    /* HB_FOFFSET, hb_fileReadAt/WriteAt/Flush, hb_fileDelete */
 #include "hbapierr.h"   /* hb_errRT_BASE                                    */
 
+/* Minimal FPT definitions — mirror of hbrddfpt.h.  We do NOT include that
+ * header because it redefines SUPERTABLE to (&fptSuper), which would break
+ * the SUPER_* macro expansions that this TU inherits from hbrddcdx.h
+ * (SUPERTABLE = &cdxSuper).  Only two bits are needed: the 8-byte memo
+ * block header layout and the FPTIT_TEXT type tag.                        */
+typedef struct _CDXEX_FPTBLOCK
+{
+   HB_BYTE  type[ 4 ];                 /* big-endian FPTIT_* type tag     */
+   HB_BYTE  size[ 4 ];                 /* big-endian payload length       */
+} CDXEX_FPTBLOCK;
+#define CDXEX_FPTIT_TEXT    0x0001
+
 /* Pluggable crypto engine interface.
- * fn_derive  : derives a 32-byte key from the password
+ * fn_derive  : derives a 32-byte key from (password, salt)
+ *              aSalt may be NULL (engines that ignore salt)
+ *              returns HB_TRUE on success, HB_FALSE if the underlying
+ *              primitive (e.g. BCrypt) is unavailable
  * fn_encrypt : encrypts buffer in-place; nOffset is the file position (for IV)
  * fn_decrypt : decrypts buffer in-place (same signature, symmetric ciphers
  *              may share the same function body)                            */
 typedef struct _HB_CDXEX_ENGINE
 {
    const char * szName;
-   void ( * fn_derive  )( const char * szPassword, HB_BYTE * aKey );
+   HB_BOOL ( * fn_derive  )( const char * szPassword,
+                             const HB_BYTE * aSalt, HB_SIZE nSaltLen,
+                             HB_BYTE * aKey );
    void ( * fn_encrypt )( const HB_BYTE * aKey, HB_BYTE * pBuf,
                           HB_SIZE nSize, HB_FOFFSET nOffset );
    void ( * fn_decrypt )( const HB_BYTE * aKey, HB_BYTE * pBuf,
@@ -90,20 +116,61 @@ typedef struct _CDXEXAREA
    CDXAREA                   cdxarea;
    const HB_CDXEX_ENGINE *   pEngine;
    HB_BYTE                   aKey[ 32 ];
-   HB_BOOL                   fCryptoActive;   /* key loaded and ready         */
-   HB_BOOL                   fOnDiskEncrypted;/* byte-28 marker is set on disk*/
+   HB_BYTE                   aSalt[ 10 ];     /* salt stored at bytes 0x0C..0x15*/
+   HB_ULONGLONG              ullSaltNonce;    /* first 8B of salt as u64 (LE)   */
+   char                      szPendPass[ 256 ];/* password retained until derive*/
+   HB_BOOL                   fCryptoActive;   /* key loaded and ready           */
+   HB_BOOL                   fOnDiskEncrypted;/* byte-0x16 bit 0x02 set on disk */
+   HB_BOOL                   fRecClear;       /* pRecord is decrypted in mem    */
+   HB_BYTE *                 pDecBuf;         /* buffer ptr when fRecClear set  */
+   HB_ULONG                  ulDecRec;        /* recno when fRecClear set       */
 } CDXEXAREA, * LPCDXEXAREA;
 
-/* Header marker — byte 28 of the DBF header used to flag on-disk encryption */
-#define HB_CDXEX_HDR_CRYPT_OFS   28
-#define HB_CDXEX_HDR_CRYPT_MAGIC 0xCE
+/* ADS-like on-disk header layout
+ *   bytes 0x0C..0x15  (10 B)  : random salt (BCryptGenRandom)
+ *   byte  0x16       bit 0x02 : encryption marker (reserved byte that the
+ *                               parent hb_dbfWriteDBHeader never regenerates;
+ *                               survives every header rewrite via the cached
+ *                               dbfHeader image).
+ *
+ * Historical note: until 2026-12-09 the marker lived at byte 0x1C alongside
+ * bHasTags.  That byte is rewritten on every dbCommit, opening a window where
+ * a concurrent opener could latch fOnDiskEncrypted=FALSE while another worker
+ * was mid-flush -- and then write its whole session in plain.  Moving the
+ * marker to the 0x16 reserved zone closes that window structurally.  Tables
+ * created before the move are still accepted at open (both bits are checked)
+ * and transparently migrated on the first header write.
+ *
+ * bVersion stays 0x03 (plain DBF) so parent dbf1.c does not auto-trigger SIX. */
+#define HB_CDXEX_HDR_SALT_OFS   0x0C
+#define HB_CDXEX_HDR_SALT_LEN   10
+#define HB_CDXEX_HDR_MARK_OFS   0x16
+#define HB_CDXEX_HDR_MARK_OFS_LEGACY 0x1C  /* pre-2026-12-09 location */
+#define HB_CDXEX_HDR_MARK_BIT   0x02
+
+/* True if a 32-byte header image shows our marker in either the new slot
+ * (0x16) or the legacy slot (0x1C).  Used by every raw-header reader.   */
+#define HB_CDXEX_HDR_HAS_MARK( hdr ) \
+   ( ( ( ( hdr )[ HB_CDXEX_HDR_MARK_OFS        ] & HB_CDXEX_HDR_MARK_BIT ) != 0 ) || \
+     ( ( ( hdr )[ HB_CDXEX_HDR_MARK_OFS_LEGACY ] & HB_CDXEX_HDR_MARK_BIT ) != 0 ) )
+
+/* Thin wrappers: mix the per-file salt_u64 into every nonce so same password
+ * on two different files yields independent keystreams (ADS-like).         */
+#define HB_CDXEX_NONCE( pEx, ofs ) \
+   ( ( HB_FOFFSET ) ( ( HB_ULONGLONG ) ( ofs ) ^ ( pEx )->ullSaltNonce ) )
+#define HB_CDXEX_ENCRYPT( pEx, buf, sz, ofs ) \
+   ( pEx )->pEngine->fn_encrypt( ( pEx )->aKey, ( buf ), ( sz ), \
+                                 HB_CDXEX_NONCE( pEx, ofs ) )
+#define HB_CDXEX_DECRYPT( pEx, buf, sz, ofs ) \
+   ( pEx )->pEngine->fn_decrypt( ( pEx )->aKey, ( buf ), ( sz ), \
+                                 HB_CDXEX_NONCE( pEx, ofs ) )
 
 /* Forward declarations */
 static void hb_cdxexApplyEncrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
                                   HB_SIZE nSize, HB_ULONG ulPage );
 static void hb_cdxexApplyDecrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
                                   HB_SIZE nSize, HB_ULONG ulPage );
-static HB_BOOL hb_cdxexHdrMarker( DBFAREAP pDbf, HB_BOOL bSet );
+static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet );
 static HB_ERRCODE hb_cdxexWriteDBHeader( AREAP pArea );
 
 /* Macros expanded inside dbfcdx1.c when HB_CDXEX is defined.             */
@@ -123,53 +190,23 @@ static HB_ERRCODE hb_cdxexWriteDBHeader( AREAP pArea );
 #include "dbfcdx1.c"
 
 /* ======================================================================
-   PART 3 - Crypto engine: dummy (XOR, proof-of-concept only)
+   PART 3 - Crypto engine: AES-256-CTR (BCrypt on Windows, OpenSSL on Linux; single-threaded)
    ====================================================================== */
 
-static void s_dummyDerive( const char * szPassword, HB_BYTE * aKey )
-{
-   /* seed = XOR-sum of all password bytes, then spread over 32 bytes      */
-   HB_BYTE   acc = 0x5A;
-   HB_SIZE   i;
-
-   for( i = 0; szPassword[ i ]; i++ )
-      acc ^= ( HB_BYTE ) szPassword[ i ];
-   if( acc == 0 )
-      acc = 0x5A;
-
-   for( i = 0; i < 32; i++ )
-      aKey[ i ] = ( HB_BYTE ) ( acc ^ ( HB_BYTE ) i );
-}
-
-static void s_dummyXor( const HB_BYTE * aKey, HB_BYTE * pBuf,
-                        HB_SIZE nSize, HB_FOFFSET nOffset )
-{
-   HB_SIZE i;
-   HB_SYMBOL_UNUSED( nOffset );
-   for( i = 0; i < nSize; i++ )
-      pBuf[ i ] ^= aKey[ i & 31 ];
-}
-
-static const HB_CDXEX_ENGINE s_engineDummy =
-{
-   "dummy",
-   s_dummyDerive,
-   s_dummyXor,   /* encrypt */
-   s_dummyXor    /* decrypt (XOR is its own inverse) */
-};
-
-/* ======================================================================
-   PART 3b - Crypto engine: AES-256-CTR  (Windows BCrypt, single-threaded)
-   ====================================================================== */
+#if defined( _WIN32 )
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <bcrypt.h>
-#pragma comment( lib, "bcrypt.lib" )
+#if defined( _MSC_VER )
+#pragma comment( lib, "bcrypt.lib" )   /* MSVC auto-link; mingw uses {mingw64}-lbcrypt */
+#endif
 
 /* Per-process BCrypt providers, opened lazily on first use */
-static BCRYPT_ALG_HANDLE s_hBcAes = NULL;   /* AES / ECB  */
-static BCRYPT_ALG_HANDLE s_hBcSha = NULL;   /* SHA-256    */
+static BCRYPT_ALG_HANDLE s_hBcAes     = NULL;   /* AES / ECB        */
+static BCRYPT_ALG_HANDLE s_hBcSha     = NULL;   /* SHA-256 plain    */
+static BCRYPT_ALG_HANDLE s_hBcShaHmac = NULL;   /* SHA-256 HMAC flag*/
+static BCRYPT_ALG_HANDLE s_hBcRng     = NULL;   /* CSPRNG           */
 
 static void hb_bcryptEnsureAlg( void )
 {
@@ -182,6 +219,23 @@ static void hb_bcryptEnsureAlg( void )
                          sizeof( BCRYPT_CHAIN_MODE_ECB ), 0 );
    BCryptOpenAlgorithmProvider( &s_hBcSha,
                                 BCRYPT_SHA256_ALGORITHM, NULL, 0 );
+   BCryptOpenAlgorithmProvider( &s_hBcShaHmac,
+                                BCRYPT_SHA256_ALGORITHM, NULL,
+                                BCRYPT_ALG_HANDLE_HMAC_FLAG );
+   BCryptOpenAlgorithmProvider( &s_hBcRng,
+                                BCRYPT_RNG_ALGORITHM, NULL, 0 );
+}
+
+/* Fill pBuf with nSize cryptographically-random bytes via BCryptGenRandom.
+ * Returns HB_TRUE on success. On failure, buffer content is unspecified.  */
+static HB_BOOL hb_cdxexGenRandom( HB_BYTE * pBuf, HB_SIZE nSize )
+{
+   hb_bcryptEnsureAlg();
+   if( s_hBcRng )
+      return BCryptGenRandom( s_hBcRng, ( PUCHAR ) pBuf,
+                              ( ULONG ) nSize, 0 ) == 0;
+   return BCryptGenRandom( NULL, ( PUCHAR ) pBuf, ( ULONG ) nSize,
+                           BCRYPT_USE_SYSTEM_PREFERRED_RNG ) == 0;
 }
 
 /* Cached AES key to avoid re-importing the same 32-byte key on every page */
@@ -189,16 +243,16 @@ static HB_BYTE           s_aesLastKey[ 32 ] = { 0 };
 static BCRYPT_KEY_HANDLE s_hBcKey           = NULL;
 static PBYTE             s_pBcKeyObj        = NULL;
 
-static void hb_bcryptEnsureKey( const HB_BYTE * aKey )
+static HB_BOOL hb_cdxexEnsureKey( const HB_BYTE * aKey )
 {
    DWORD cbKeyObj = 0, cbResult = 0;
 
    hb_bcryptEnsureAlg();
    if( ! s_hBcAes )
-      return;
+      return HB_FALSE;
 
    if( s_hBcKey && memcmp( s_aesLastKey, aKey, 32 ) == 0 )
-      return;   /* same key — reuse cached handle */
+      return HB_TRUE;   /* same key — reuse cached handle */
 
    if( s_hBcKey )  { BCryptDestroyKey( s_hBcKey ); s_hBcKey = NULL; }
    if( s_pBcKeyObj ) { hb_xfree( s_pBcKeyObj ); s_pBcKeyObj = NULL; }
@@ -212,7 +266,110 @@ static void hb_bcryptEnsureKey( const HB_BYTE * aKey )
                                    s_pBcKeyObj, cbKeyObj,
                                    ( PUCHAR ) aKey, 32, 0 ) == 0 )
       memcpy( s_aesLastKey, aKey, 32 );
+   return s_hBcKey != NULL;
 }
+
+/* One ECB call generates the whole keystream over the counter buffer */
+static void s_aesKeystream( const HB_BYTE * pCtr, HB_BYTE * pKs,
+                            HB_SIZE nBytes )
+{
+   DWORD cbResult = 0;
+   BCryptEncrypt( s_hBcKey, ( PUCHAR ) pCtr, ( ULONG ) nBytes, NULL, NULL, 0,
+                  pKs, ( ULONG ) nBytes, &cbResult, 0 );
+}
+
+/* Key derivation: HMAC-SHA256(password, salt) -> 32-byte AES key.
+ * ADS-like one-shot: no PBKDF2 iterations (a design decision — salt gives
+ * per-file key uniqueness; iteration count is a separate attack-cost knob).
+ *
+ * Returns HB_FALSE if BCrypt is unavailable or fails.  Callers MUST treat
+ * this as a hard error — never substitute a weaker fallback silently.      */
+static HB_BOOL s_aesDerive( const char * szPassword,
+                            const HB_BYTE * aSalt, HB_SIZE nSaltLen,
+                            HB_BYTE * aKey )
+{
+   BCRYPT_HASH_HANDLE hHash = NULL;
+   HB_BYTE            hashObj[ 512 ];   /* SHA-256 obj is ~60 bytes on Windows */
+
+   hb_bcryptEnsureAlg();
+
+   if( ! s_hBcShaHmac )
+      return HB_FALSE;
+
+   if( BCryptCreateHash( s_hBcShaHmac, &hHash, hashObj, sizeof( hashObj ),
+                         ( PUCHAR ) szPassword,
+                         ( ULONG ) strlen( szPassword ), 0 ) != 0 )
+      return HB_FALSE;
+
+   if( aSalt && nSaltLen > 0 )
+      BCryptHashData( hHash, ( PUCHAR ) aSalt, ( ULONG ) nSaltLen, 0 );
+   BCryptFinishHash( hHash, aKey, 32, 0 );
+   BCryptDestroyHash( hHash );
+   return HB_TRUE;
+}
+
+#else  /* Linux: OpenSSL libcrypto (requires libssl-dev / -lcrypto) */
+
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
+
+/* Fill pBuf with nSize cryptographically-random bytes via RAND_bytes.
+ * Returns HB_TRUE on success. On failure, buffer content is unspecified.  */
+static HB_BOOL hb_cdxexGenRandom( HB_BYTE * pBuf, HB_SIZE nSize )
+{
+   return RAND_bytes( pBuf, ( int ) nSize ) == 1;
+}
+
+/* Cached AES context to avoid re-importing the same 32-byte key per page */
+static HB_BYTE          s_aesLastKey[ 32 ] = { 0 };
+static EVP_CIPHER_CTX * s_pAesCtx           = NULL;
+
+static HB_BOOL hb_cdxexEnsureKey( const HB_BYTE * aKey )
+{
+   if( s_pAesCtx && memcmp( s_aesLastKey, aKey, 32 ) == 0 )
+      return HB_TRUE;   /* same key — reuse cached context */
+
+   if( ! s_pAesCtx )
+      s_pAesCtx = EVP_CIPHER_CTX_new();
+   if( ! s_pAesCtx )
+      return HB_FALSE;
+
+   EVP_EncryptInit_ex( s_pAesCtx, EVP_aes_256_ecb(), NULL, aKey, NULL );
+   EVP_CIPHER_CTX_set_padding( s_pAesCtx, 0 );
+   memcpy( s_aesLastKey, aKey, 32 );
+   return HB_TRUE;
+}
+
+/* One ECB shot generates the whole keystream over the counter buffer */
+static void s_aesKeystream( const HB_BYTE * pCtr, HB_BYTE * pKs,
+                            HB_SIZE nBytes )
+{
+   int nOut = 0, nFin = 0;
+
+   EVP_EncryptInit_ex( s_pAesCtx, NULL, NULL, NULL, NULL );  /* reset, keep key */
+   EVP_EncryptUpdate( s_pAesCtx, pKs, &nOut, pCtr, ( int ) nBytes );
+   EVP_EncryptFinal_ex( s_pAesCtx, pKs + nOut, &nFin );
+}
+
+/* Key derivation: HMAC-SHA256(password, salt) -> 32-byte AES key.
+ * Identical construction to the Windows branch (same one-shot ADS-like
+ * design); OpenSSL HMAC() is byte-equivalent to the BCrypt HMAC above.
+ * Returns HB_FALSE on failure — callers treat this as a hard error.       */
+static HB_BOOL s_aesDerive( const char * szPassword,
+                            const HB_BYTE * aSalt, HB_SIZE nSaltLen,
+                            HB_BYTE * aKey )
+{
+   unsigned int nOut = 0;
+
+   if( ! HMAC( EVP_sha256(),
+               szPassword, ( int ) strlen( szPassword ),
+               aSalt, nSaltLen, aKey, &nOut ) )
+      return HB_FALSE;
+   return nOut == 32;
+}
+
+#endif
 
 /*
  * AES-256-CTR encrypt/decrypt (symmetric: same function for both).
@@ -220,81 +377,76 @@ static void hb_bcryptEnsureKey( const HB_BYTE * aKey )
  *   [  0.. 7]  block index within the page  (64-bit)
  *   [ 8..15]  page offset / nonce           (64-bit)
  * This guarantees a unique counter for every 16-byte block in the file.
+ *
+ * Bulk strategy: build all counters in one contiguous buffer and emit the
+ * keystream with a SINGLE call (ECB mode).  Reduces crypto calls from
+ * one-per-16-bytes down to one-per-call.  Stack buffer covers the common
+ * cases (DBF record up to ~4 KB, CDX page 512 B, FPT block 512 B);
+ * larger inputs fall back to the heap.
  */
+#define S_AES_CTR_STACK_BLOCKS  256                  /* 4 KB */
+#define S_AES_CTR_STACK_BYTES   ( S_AES_CTR_STACK_BLOCKS * 16 )
+
 static void s_aesCtr( const HB_BYTE * aKey, HB_BYTE * pBuf,
                       HB_SIZE nSize, HB_FOFFSET nOffset )
 {
-   HB_BYTE        ctr[ 16 ], ks[ 16 ];
+   HB_BYTE        ctrStack[ S_AES_CTR_STACK_BYTES ];
+   HB_BYTE        ksStack[  S_AES_CTR_STACK_BYTES ];
+   HB_BYTE *      pCtr    = ctrStack;
+   HB_BYTE *      pKs     = ksStack;
    HB_ULONGLONG   ulOfs   = ( HB_ULONGLONG ) ( HB_LONGLONG ) nOffset;
-   HB_ULONGLONG   nBlock  = 0;
+   HB_SIZE        nBlocks = ( nSize + 15 ) / 16;
+   HB_SIZE        nCtrBytes = nBlocks * 16;
+   HB_BOOL        fHeap   = HB_FALSE;
    HB_SIZE        i;
-   DWORD          cbResult;
+   HB_ULONGLONG   nBlock;
 
-   hb_bcryptEnsureKey( aKey );
-   if( ! s_hBcKey )
-      return;   /* BCrypt unavailable — data unchanged (should never happen) */
+   if( nSize == 0 )
+      return;
 
-   /* Set the page nonce in the lower 8 bytes of the counter block */
-   ctr[  8 ] = ( HB_BYTE ) ( ulOfs >> 56 );
-   ctr[  9 ] = ( HB_BYTE ) ( ulOfs >> 48 );
-   ctr[ 10 ] = ( HB_BYTE ) ( ulOfs >> 40 );
-   ctr[ 11 ] = ( HB_BYTE ) ( ulOfs >> 32 );
-   ctr[ 12 ] = ( HB_BYTE ) ( ulOfs >> 24 );
-   ctr[ 13 ] = ( HB_BYTE ) ( ulOfs >> 16 );
-   ctr[ 14 ] = ( HB_BYTE ) ( ulOfs >>  8 );
-   ctr[ 15 ] = ( HB_BYTE ) ( ulOfs        );
+   if( ! hb_cdxexEnsureKey( aKey ) )
+      return;   /* crypto backend unavailable — data unchanged (should never happen) */
 
-   for( i = 0; i < nSize; i += 16 )
+   if( nCtrBytes > S_AES_CTR_STACK_BYTES )
    {
-      HB_SIZE j, nChunk;
-
-      /* Block index in upper 8 bytes */
-      ctr[ 0 ] = ( HB_BYTE ) ( nBlock >> 56 );
-      ctr[ 1 ] = ( HB_BYTE ) ( nBlock >> 48 );
-      ctr[ 2 ] = ( HB_BYTE ) ( nBlock >> 40 );
-      ctr[ 3 ] = ( HB_BYTE ) ( nBlock >> 32 );
-      ctr[ 4 ] = ( HB_BYTE ) ( nBlock >> 24 );
-      ctr[ 5 ] = ( HB_BYTE ) ( nBlock >> 16 );
-      ctr[ 6 ] = ( HB_BYTE ) ( nBlock >>  8 );
-      ctr[ 7 ] = ( HB_BYTE ) ( nBlock        );
-      nBlock++;
-
-      BCryptEncrypt( s_hBcKey, ctr, 16, NULL, NULL, 0,
-                     ks, 16, &cbResult, 0 );
-
-      nChunk = nSize - i < 16 ? nSize - i : 16;
-      for( j = 0; j < nChunk; j++ )
-         pBuf[ i + j ] ^= ks[ j ];
+      pCtr = ( HB_BYTE * ) hb_xgrab( nCtrBytes );
+      pKs  = ( HB_BYTE * ) hb_xgrab( nCtrBytes );
+      fHeap = HB_TRUE;
    }
-}
 
-/* Key derivation: SHA-256(password) → 32-byte AES key */
-static void s_aesDerive( const char * szPassword, HB_BYTE * aKey )
-{
-   BCRYPT_HASH_HANDLE hHash = NULL;
-   HB_BYTE            hashObj[ 512 ];   /* SHA-256 obj is ~60 bytes on Windows */
-
-   hb_bcryptEnsureAlg();
-
-   if( s_hBcSha &&
-       BCryptCreateHash( s_hBcSha, &hHash, hashObj, sizeof( hashObj ),
-                         NULL, 0, 0 ) == 0 )
+   /* Fill counter buffer: each 16-byte slot = [ block_idx(8) || nonce(8) ] big-endian */
+   for( nBlock = 0; nBlock < nBlocks; nBlock++ )
    {
-      BCryptHashData( hHash, ( PUCHAR ) szPassword,
-                      ( ULONG ) strlen( szPassword ), 0 );
-      BCryptFinishHash( hHash, aKey, 32, 0 );
-      BCryptDestroyHash( hHash );
+      HB_BYTE * c = pCtr + nBlock * 16;
+      c[  0 ] = ( HB_BYTE ) ( nBlock >> 56 );
+      c[  1 ] = ( HB_BYTE ) ( nBlock >> 48 );
+      c[  2 ] = ( HB_BYTE ) ( nBlock >> 40 );
+      c[  3 ] = ( HB_BYTE ) ( nBlock >> 32 );
+      c[  4 ] = ( HB_BYTE ) ( nBlock >> 24 );
+      c[  5 ] = ( HB_BYTE ) ( nBlock >> 16 );
+      c[  6 ] = ( HB_BYTE ) ( nBlock >>  8 );
+      c[  7 ] = ( HB_BYTE ) ( nBlock        );
+      c[  8 ] = ( HB_BYTE ) ( ulOfs  >> 56 );
+      c[  9 ] = ( HB_BYTE ) ( ulOfs  >> 48 );
+      c[ 10 ] = ( HB_BYTE ) ( ulOfs  >> 40 );
+      c[ 11 ] = ( HB_BYTE ) ( ulOfs  >> 32 );
+      c[ 12 ] = ( HB_BYTE ) ( ulOfs  >> 24 );
+      c[ 13 ] = ( HB_BYTE ) ( ulOfs  >> 16 );
+      c[ 14 ] = ( HB_BYTE ) ( ulOfs  >>  8 );
+      c[ 15 ] = ( HB_BYTE ) ( ulOfs        );
    }
-   else
+
+   /* One shot generates the whole keystream */
+   s_aesKeystream( pCtr, pKs, nCtrBytes );
+
+   /* XOR keystream into the input buffer (truncate to exact nSize) */
+   for( i = 0; i < nSize; i++ )
+      pBuf[ i ] ^= pKs[ i ];
+
+   if( fHeap )
    {
-      /* Fallback: XOR-spread (BCrypt unavailable) */
-      HB_BYTE acc = 0x5A;
-      HB_SIZE i;
-      for( i = 0; szPassword[ i ]; i++ )
-         acc ^= ( HB_BYTE ) szPassword[ i ];
-      if( acc == 0 ) acc = 0x5A;
-      for( i = 0; i < 32; i++ )
-         aKey[ i ] = ( HB_BYTE ) ( acc ^ ( HB_BYTE ) i );
+      hb_xfree( pCtr );
+      hb_xfree( pKs );
    }
 }
 
@@ -306,49 +458,10 @@ static const HB_CDXEX_ENGINE s_engineAes =
    s_aesCtr    /* decrypt (CTR is its own inverse) */
 };
 
-/* ======================================================================
-   PART 3c - Crypto engine: rot13 (proof-of-concept, letters only)
-   Demonstrates that any byte-level transform can be plugged in.
-   ROT13 is self-inverse: encrypt == decrypt.
-   ====================================================================== */
-
-static void s_rot13Derive( const char * szPassword, HB_BYTE * aKey )
-{
-   /* Key not used by ROT13; store password bytes as a marker only */
-   HB_SIZE len = strlen( szPassword );
-   HB_SIZE i;
-   for( i = 0; i < 32; i++ )
-      aKey[ i ] = ( HB_BYTE ) szPassword[ i % ( len ? len : 1 ) ];
-}
-
-static void s_rot13Crypt( const HB_BYTE * aKey, HB_BYTE * pBuf,
-                          HB_SIZE nSize, HB_FOFFSET nOffset )
-{
-   HB_SIZE i;
-   HB_SYMBOL_UNUSED( aKey );
-   HB_SYMBOL_UNUSED( nOffset );
-   for( i = 0; i < nSize; i++ )
-   {
-      HB_BYTE b = pBuf[ i ];
-      if(      b >= 'A' && b <= 'Z' ) pBuf[ i ] = ( HB_BYTE ) ( 'A' + ( b - 'A' + 13 ) % 26 );
-      else if( b >= 'a' && b <= 'z' ) pBuf[ i ] = ( HB_BYTE ) ( 'a' + ( b - 'a' + 13 ) % 26 );
-   }
-}
-
-static const HB_CDXEX_ENGINE s_engineRot13 =
-{
-   "rot13",
-   s_rot13Derive,
-   s_rot13Crypt,   /* encrypt */
-   s_rot13Crypt    /* decrypt (ROT13 is its own inverse) */
-};
-
 /* Engine registry - NULL-terminated, extend here for future engines      */
 static const HB_CDXEX_ENGINE * const s_engines[] =
 {
-   &s_engineDummy,
    &s_engineAes,
-   &s_engineRot13,
    NULL
 };
 
@@ -372,16 +485,14 @@ static void hb_cdxexApplyEncrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
                                   HB_SIZE nSize, HB_ULONG ulPage )
 {
    if( pExArea->fCryptoActive && pExArea->fOnDiskEncrypted && pExArea->pEngine )
-      pExArea->pEngine->fn_encrypt( pExArea->aKey, pBuf, nSize,
-                                    ( HB_FOFFSET ) ulPage );
+      HB_CDXEX_ENCRYPT( pExArea, pBuf, nSize, ( HB_FOFFSET ) ulPage );
 }
 
 static void hb_cdxexApplyDecrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
                                   HB_SIZE nSize, HB_ULONG ulPage )
 {
    if( pExArea->fCryptoActive && pExArea->fOnDiskEncrypted && pExArea->pEngine )
-      pExArea->pEngine->fn_decrypt( pExArea->aKey, pBuf, nSize,
-                                    ( HB_FOFFSET ) ulPage );
+      HB_CDXEX_DECRYPT( pExArea, pBuf, nSize, ( HB_FOFFSET ) ulPage );
 }
 
 /* ======================================================================
@@ -401,68 +512,136 @@ static void hb_cdxexApplyDecrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
 #define HB_CDXEX_DBF_BASE   ( ( HB_FOFFSET ) HB_LL( 0x100000000 ) )
 #define HB_CDXEX_MEMO_BASE  ( ( HB_FOFFSET ) HB_LL( 0x200000000 ) )
 
-/* Encrypt or decrypt pRecord in-place.  Uses ulRecNo as per-record nonce. */
-static void hb_cdxexCryptRecord( LPCDXEXAREA pEx, HB_BOOL bEncrypt )
+/* Forward: super table filled by hb_rddInheritEx at RDD registration time. */
+static RDDFUNCS   cdxexSuper;
+static HB_USHORT  s_cdxexRddId = 0;
+
+/* Fase 3: lazy-decrypt helper.
+ *
+ * Invariant (Fase 3): pRecord may hold CLEAR bytes (fRecClear == TRUE) or
+ * ENCRYPTED bytes (fRecClear == FALSE).  After SUPER reloads from disk via
+ * the lazy-read path, pRecord holds encrypted bytes => fRecClear must be
+ * FALSE.  getValue/putValue call this helper so the record is decrypted
+ * AT MOST ONCE per (record cache lifetime).  putRec re-encrypts before
+ * flushing to disk.
+ */
+static void hb_cdxexEnsureDecrypted( LPCDXEXAREA pEx )
 {
    AREAP    pArea = ( AREAP ) pEx;
    DBFAREAP pDbf  = &pEx->cdxarea.dbfarea;
 
    if( ! pEx->fCryptoActive || ! pEx->fOnDiskEncrypted || ! pEx->pEngine )
       return;
+
+   /* Force lazy disk read if the record buffer is stale (e.g. post-GOTO).
+    * We read directly rather than calling SUPER_DELETED/SELF_GETREC because
+    * the inherited DBF getRec path treats bytes 'D'/'E' at offset 0 as the
+    * DBF/SIX "encrypted" flag and rewrites pRecord[0] — our ciphertext may
+    * happen to start with those bytes, which corrupts the record. */
+   if( ! pDbf->fValidBuffer && pDbf->fPositioned && pDbf->pRecord )
+   {
+      if( pDbf->ulRecNo == 0 || pDbf->ulRecNo > pDbf->ulRecCount )
+      {
+         pArea->fEof = pDbf->fValidBuffer = HB_TRUE;
+         return;
+      }
+      if( hb_fileReadAt( pDbf->pDataFile, pDbf->pRecord, pDbf->uiRecordLen,
+                         ( HB_FOFFSET ) pDbf->uiHeaderLen +
+                         ( HB_FOFFSET ) ( pDbf->ulRecNo - 1 ) *
+                         ( HB_FOFFSET ) pDbf->uiRecordLen )
+          != ( HB_SIZE ) pDbf->uiRecordLen )
+         return;
+      pDbf->fValidBuffer = HB_TRUE;
+      pEx->fRecClear = HB_FALSE;
+   }
+
    if( pArea->fEof || pDbf->ulRecNo == 0 )
       return;
 
-   if( bEncrypt )
-      pEx->pEngine->fn_encrypt( pEx->aKey, pDbf->pRecord,
-                                pDbf->uiRecordLen,
-                                HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo );
-   else
-      pEx->pEngine->fn_decrypt( pEx->aKey, pDbf->pRecord,
-                                pDbf->uiRecordLen,
-                                HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo );
+   /* CDX hb_cdxTagDoIndex (fDirectRead path) swaps pDbf->pRecord to point
+    * at its own sort buffer which holds ENCRYPTED bytes read raw from disk.
+    * fRecClear tied to the normal record buffer is stale for that case —
+    * detect the swap by comparing buffer pointer + record number. */
+   if( pEx->fRecClear &&
+       ( pEx->pDecBuf != pDbf->pRecord || pEx->ulDecRec != pDbf->ulRecNo ) )
+      pEx->fRecClear = HB_FALSE;
 
+   if( ! pEx->fRecClear )
+   {
+      HB_CDXEX_DECRYPT( pEx, pDbf->pRecord, pDbf->uiRecordLen,
+                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo );
+      pEx->fRecClear = HB_TRUE;
+      pEx->pDecBuf   = pDbf->pRecord;
+      pEx->ulDecRec  = pDbf->ulRecNo;
+      /* refresh fDeleted now that pRecord[0] is in clear text */
+      pDbf->fDeleted = pDbf->pRecord[ 0 ] == '*';
+   }
 }
 
 /* ======================================================================
-   PART 5 - Global pending setup (consumed once per USE/CREATE)
+   PART 5 - Password resolution
+
+   Two layers:
+     - s_szGeneralPass: application-wide password set by DbfcdxexSetup(cPass).
+       Sticky: survives across USE/CREATE calls until explicitly cleared.
+     - s_szPendingPass: one-shot override armed by DbfcdxexSetPendingPass(),
+       invoked by the "USE ... PASSWORD <pw>" #command for per-table keys.
+       Consumed (cleared) by the first subsequent open/create.
+
+   Resolution at open/create: pending beats general.  Engine is always
+   "aes256" since v1.0 (dummy/rot13 removed).
    ====================================================================== */
 
-static char s_szPendingEngine[ 32 ] = "";
-static char s_szPendingPass[ 256 ]  = "";
+static char s_szGeneralPass[ 256 ] = "";
+static char s_szPendingPass[ 256 ] = "";
 
 /* ======================================================================
    PART 6 - DBFCDXEX RDD overrides
    ====================================================================== */
 
-static RDDFUNCS   cdxexSuper;
-static HB_USHORT  s_cdxexRddId = 0;
-
 /* Redefine SUPERTABLE so SUPER_xxx macros in our functions use cdxexSuper */
 #undef  SUPERTABLE
 #define SUPERTABLE  ( &cdxexSuper )
 
-/* append: SUPER creates a blank record; encrypt it to maintain Invariant D
- * (pRecord is always in encrypted state in memory).                      */
+/* append: SUPER creates a blank record (spaces) and may flush it to disk
+ * in shared mode BEFORE our putRec has consistent state.  To avoid a
+ * CLEAR-blank being left on disk, we forcibly re-encrypt pRecord after
+ * SUPER_APPEND completes and overwrite the disk slot with ciphertext.
+ * fRecClear is set to FALSE so the next field access decrypts (once). */
 static HB_ERRCODE hb_cdxexAppend( AREAP pArea, HB_BOOL bUnLockAll )
 {
    LPCDXEXAREA pEx     = ( LPCDXEXAREA ) pArea;
+   DBFAREAP    pDbf    = &pEx->cdxarea.dbfarea;
    HB_ERRCODE  errCode;
 
    errCode = SUPER_APPEND( pArea, bUnLockAll );
 
-   if( errCode == HB_SUCCESS && pEx->fCryptoActive && pEx->fOnDiskEncrypted )
-      hb_cdxexCryptRecord( pEx, HB_TRUE );
+   if( errCode == HB_SUCCESS && pEx->fCryptoActive && pEx->fOnDiskEncrypted &&
+       pEx->pEngine && ! pArea->fEof && pDbf->ulRecNo != 0 )
+   {
+      HB_CDXEX_ENCRYPT( pEx, pDbf->pRecord, pDbf->uiRecordLen,
+                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo );
+      pEx->fRecClear = HB_FALSE;   /* pRecord now holds ciphertext */
+
+      if( pDbf->fShared && pDbf->pDataFile )
+      {
+         /* SUPER_APPEND's internal GOCOLD wrote CLEAR blank to disk before
+          * our state was coherent; overwrite with ciphertext. */
+         hb_fileWriteAt( pDbf->pDataFile, pDbf->pRecord,
+                         ( HB_SIZE ) pDbf->uiRecordLen,
+                         ( HB_FOFFSET ) pDbf->uiHeaderLen +
+                         ( HB_FOFFSET ) ( pDbf->ulRecNo - 1 ) *
+                         ( HB_FOFFSET ) pDbf->uiRecordLen );
+      }
+   }
+
    return errCode;
 }
 
-/* getValue: decrypt → SUPER (reads plaintext) → re-encrypt.
- * For memo fields: also decrypt the FPT string SUPER returned.
- *
- * hb_dbfGoTo sets fValidBuffer=FALSE without reading from disk (lazy read).
- * hb_dbfGetValue then reads on demand inside SUPER_GETVALUE, AFTER our
- * decrypt has already run on the stale blank buffer.  Fix: force the lazy
- * disk read via SUPER_DELETED before our decrypt, so pRecord has the
- * encrypted on-disk content when we XOR it.                               */
+/* getValue (Fase 3): decrypt-once-then-cached.  Decrypts pRecord in place
+ * (if not already clear) and delegates to SUPER_GETVALUE.  No re-encrypt
+ * on exit: pRecord stays clear until putRec flushes it or the buffer is
+ * invalidated by a position change. */
 static HB_ERRCODE hb_cdxexGetValue( AREAP pArea, HB_USHORT uiIndex,
                                     PHB_ITEM pItem )
 {
@@ -478,16 +657,8 @@ static HB_ERRCODE hb_cdxexGetValue( AREAP pArea, HB_USHORT uiIndex,
              ( pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_MEMO ||
                pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_ANY ) );
 
-   /* Force lazy disk read if fValidBuffer is FALSE (e.g. after GOTO) */
-   if( ! pDbf->fValidBuffer )
-   {
-      HB_BOOL bDel = HB_FALSE;
-      SUPER_DELETED( pArea, &bDel );
-   }
-
-   hb_cdxexCryptRecord( pEx, HB_FALSE );
+   hb_cdxexEnsureDecrypted( pEx );
    errCode = SUPER_GETVALUE( pArea, uiIndex, pItem );
-   hb_cdxexCryptRecord( pEx, HB_TRUE );
 
    if( errCode == HB_SUCCESS && bMemo && HB_IS_STRING( pItem ) )
    {
@@ -499,15 +670,15 @@ static HB_ERRCODE hb_cdxexGetValue( AREAP pArea, HB_USHORT uiIndex,
 
       memcpy( pBuf, hb_itemGetCPtr( pItem ), nLen );
       pBuf[ nLen ] = 0;
-      pEx->pEngine->fn_decrypt( pEx->aKey, pBuf, nLen, nNonce );
+      HB_CDXEX_DECRYPT( pEx, pBuf, nLen, nNonce );
       hb_itemPutCL( pItem, ( const char * ) pBuf, nLen );
       hb_xfree( pBuf );
    }
    return errCode;
 }
 
-/* putValue: encrypt memo content before storing; for all fields
- * decrypt → SUPER → re-encrypt to keep pRecord in encrypted state.  */
+/* putValue (Fase 3): encrypt memo content; delegate to SUPER_PUTVALUE
+ * with pRecord in CLEAR state.  No re-encrypt on exit. */
 static HB_ERRCODE hb_cdxexPutValue( AREAP pArea, HB_USHORT uiIndex,
                                     PHB_ITEM pItem )
 {
@@ -524,6 +695,19 @@ static HB_ERRCODE hb_cdxexPutValue( AREAP pArea, HB_USHORT uiIndex,
              ( pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_MEMO ||
                pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_ANY ) );
 
+   /* Non-string memos (arrays, dates, numbers, ...) would reach the FPT
+    * in clear because the parent serializes them with native type tags
+    * that we cannot encrypt without breaking the on-disk format.  Reject
+    * explicitly rather than leak content silently.                        */
+   if( bMemo && ! HB_IS_STRING( pItem ) && ! HB_IS_NIL( pItem ) )
+   {
+      hb_errRT_BASE( EG_UNSUPPORTED, 2013,
+         "Non-string memo values are not supported on encrypted "
+         "DBFCDXEX tables; serialize to a string before REPLACE",
+         "DBFCDXEX_PUTVALUE", 0 );
+      return HB_FAILURE;
+   }
+
    if( bMemo && HB_IS_STRING( pItem ) )
    {
       HB_SIZE    nLen   = hb_itemGetCLen( pItem );
@@ -534,26 +718,58 @@ static HB_ERRCODE hb_cdxexPutValue( AREAP pArea, HB_USHORT uiIndex,
 
       memcpy( pBuf, hb_itemGetCPtr( pItem ), nLen );
       pBuf[ nLen ] = 0;
-      pEx->pEngine->fn_encrypt( pEx->aKey, pBuf, nLen, nNonce );
+      HB_CDXEX_ENCRYPT( pEx, pBuf, nLen, nNonce );
       pEncItem = hb_itemNew( NULL );
       hb_itemPutCL( pEncItem, ( const char * ) pBuf, nLen );
       hb_xfree( pBuf );
    }
 
-   /* Force lazy disk read if fValidBuffer is FALSE (e.g. after GOTO) */
-   if( ! pDbf->fValidBuffer )
-   {
-      HB_BOOL bDel = HB_FALSE;
-      SUPER_DELETED( pArea, &bDel );
-   }
-
-   hb_cdxexCryptRecord( pEx, HB_FALSE );
+   hb_cdxexEnsureDecrypted( pEx );
    errCode = SUPER_PUTVALUE( pArea, uiIndex, pEncItem ? pEncItem : pItem );
-   hb_cdxexCryptRecord( pEx, HB_TRUE );
 
    if( pEncItem )
       hb_itemRelease( pEncItem );
 
+   return errCode;
+}
+
+/* putRec (Fase 3): called by hb_dbfWriteRecord (goCold flush) with
+ * pBuffer == NULL to write pRecord to disk.  If pRecord is clear, encrypt
+ * in place before the parent writes it and leave pRecord encrypted; the
+ * next field access will re-decrypt via EnsureDecrypted.  For non-NULL
+ * pBuffer (external replace, rare) we do not touch pRecord; SUPER copies
+ * pBuffer into pRecord verbatim and we mark pRecord as clear (caller
+ * provided clear bytes). */
+static HB_ERRCODE hb_cdxexPutRec( AREAP pArea, const HB_BYTE * pBuffer )
+{
+   LPCDXEXAREA pEx  = ( LPCDXEXAREA ) pArea;
+   DBFAREAP    pDbf = &pEx->cdxarea.dbfarea;
+   HB_ERRCODE  errCode;
+
+   if( pBuffer != NULL )
+   {
+      errCode = SUPER_PUTREC( pArea, pBuffer );
+      if( errCode == HB_SUCCESS && pEx->fCryptoActive && pEx->fOnDiskEncrypted )
+      {
+         pEx->fRecClear = HB_TRUE;
+         pEx->pDecBuf   = pDbf->pRecord;
+         pEx->ulDecRec  = pDbf->ulRecNo;
+      }
+      return errCode;
+   }
+
+   if( ! pEx->fCryptoActive || ! pEx->fOnDiskEncrypted || ! pEx->pEngine ||
+       pArea->fEof || pDbf->ulRecNo == 0 )
+      return SUPER_PUTREC( pArea, pBuffer );
+
+   if( pEx->fRecClear )
+   {
+      HB_CDXEX_ENCRYPT( pEx, pDbf->pRecord, pDbf->uiRecordLen,
+                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo );
+      pEx->fRecClear = HB_FALSE;   /* pRecord now matches on-disk ciphertext */
+   }
+
+   errCode = SUPER_PUTREC( pArea, pBuffer );
    return errCode;
 }
 
@@ -574,73 +790,236 @@ static HB_ERRCODE hb_cdxexNewArea( AREAP pArea )
    {
       LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
       pEx->pEngine          = NULL;
-      memset( pEx->aKey, 0, sizeof( pEx->aKey ) );
+      memset( pEx->aKey,  0, sizeof( pEx->aKey  ) );
+      memset( pEx->aSalt, 0, sizeof( pEx->aSalt ) );
+      pEx->ullSaltNonce     = 0;
+      pEx->szPendPass[ 0 ]  = '\0';
       pEx->fCryptoActive    = HB_FALSE;
       pEx->fOnDiskEncrypted = HB_FALSE;
+      pEx->fRecClear        = HB_FALSE;
+      pEx->pDecBuf          = NULL;
+      pEx->ulDecRec         = 0;
    }
    return errCode;
 }
 
-/* Consume s_szPendingEngine/Pass and initialise pExArea crypto fields    */
+/* Compute ullSaltNonce = first 8 bytes of aSalt as little-endian u64.
+ * Used to XOR the AES-CTR nonce so same password+different salt produce
+ * independent keystreams per file.                                        */
+static void hb_cdxexSaltNonceRecompute( LPCDXEXAREA pEx )
+{
+   HB_ULONGLONG n = 0;
+   int          i;
+   for( i = 7; i >= 0; i-- )
+      n = ( n << 8 ) | ( HB_ULONGLONG ) pEx->aSalt[ i ];
+   pEx->ullSaltNonce = n;
+}
+
+/* Run the engine's fn_derive(password, salt). Password is retained in
+ * pEx->szPendPass so later salt rotations (Encrypt/DecryptTable) can
+ * re-derive. It is zeroed at Close/NewArea.
+ *
+ * Returns HB_TRUE on success. HB_FALSE means the engine's underlying
+ * primitive failed (e.g. BCrypt unavailable) -- callers MUST propagate
+ * this as an error. fCryptoActive stays FALSE in that case.              */
+static HB_BOOL hb_cdxexDeriveKey( LPCDXEXAREA pEx )
+{
+   if( pEx->pEngine && pEx->pEngine->fn_derive )
+   {
+      if( ! pEx->pEngine->fn_derive( pEx->szPendPass,
+                                     pEx->aSalt, HB_CDXEX_HDR_SALT_LEN,
+                                     pEx->aKey ) )
+      {
+         pEx->fCryptoActive = HB_FALSE;
+         return HB_FALSE;
+      }
+      hb_cdxexSaltNonceRecompute( pEx );
+      pEx->fCryptoActive = HB_TRUE;
+      return HB_TRUE;
+   }
+   return HB_FALSE;
+}
+
+/* Resolve password for this USE/CREATE and stash into pEx.
+ *   Pending (one-shot, armed by USE ... PASSWORD) wins over General.
+ *   No password at any layer => table opens plain.
+ * Pending is consumed (cleared) regardless of outcome.
+ * Key derivation is DEFERRED until the salt is known (read at OPEN,
+ * generated fresh at CREATE).                                             */
 static void hb_cdxexActivateCrypto( LPCDXEXAREA pEx )
 {
+   const char *            szPass;
    const HB_CDXEX_ENGINE * pEng;
 
-   if( s_szPendingEngine[ 0 ] == '\0' )
+   if( s_szPendingPass[ 0 ] != '\0' )
+      szPass = s_szPendingPass;
+   else if( s_szGeneralPass[ 0 ] != '\0' )
+      szPass = s_szGeneralPass;
+   else
+   {
+      s_szPendingPass[ 0 ] = '\0';
       return;
+   }
 
-   pEng = hb_cdxexFindEngine( s_szPendingEngine );
+   pEng = hb_cdxexFindEngine( "aes256" );
    if( pEng )
    {
       pEx->pEngine = pEng;
-      pEng->fn_derive( s_szPendingPass, pEx->aKey );
-      pEx->fCryptoActive = HB_TRUE;
+      hb_strncpy( pEx->szPendPass, szPass, sizeof( pEx->szPendPass ) - 1 );
    }
-   s_szPendingEngine[ 0 ] = '\0';
-   s_szPendingPass[ 0 ]   = '\0';
+   s_szPendingPass[ 0 ] = '\0';  /* one-shot consumed */
 }
 
-/* open: activate crypto then delegate; set fOnDiskEncrypted by reading byte 28 */
+/* open: delegate to SUPER then, if a password was pending and the file is
+ * marked encrypted (bit 0x02 at byte 0x16, or 0x1C for legacy tables), read
+ * the salt and derive the key.                                              */
 static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
 {
    LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
    HB_ERRCODE  errCode;
-   HB_BYTE     b;
+   HB_BYTE     hdr[ 32 ];
 
    hb_cdxexActivateCrypto( pEx );
    errCode = SUPER_OPEN( pArea, pOpenInfo );
-   if( errCode == HB_SUCCESS && pEx->fCryptoActive )
+   if( errCode == HB_SUCCESS && pEx->pEngine && pEx->szPendPass[ 0 ] )
    {
       DBFAREAP pDbf = &pEx->cdxarea.dbfarea;
       if( pDbf->pDataFile &&
-          hb_fileReadAt( pDbf->pDataFile, &b, 1,
-                         ( HB_FOFFSET ) HB_CDXEX_HDR_CRYPT_OFS ) == 1 )
-         pEx->fOnDiskEncrypted = ( b == HB_CDXEX_HDR_CRYPT_MAGIC );
+          hb_fileReadAt( pDbf->pDataFile, hdr, 32, 0 ) == 32 )
+      {
+         HB_BOOL fNew = ( hdr[ HB_CDXEX_HDR_MARK_OFS ]
+                          & HB_CDXEX_HDR_MARK_BIT ) != 0;
+         HB_BOOL fOld = ( hdr[ HB_CDXEX_HDR_MARK_OFS_LEGACY ]
+                          & HB_CDXEX_HDR_MARK_BIT ) != 0;
+         pEx->fOnDiskEncrypted = fNew || fOld;
+         if( pEx->fOnDiskEncrypted )
+         {
+            memcpy( pEx->aSalt, hdr + HB_CDXEX_HDR_SALT_OFS,
+                    HB_CDXEX_HDR_SALT_LEN );
+            /* Legacy table: poke the new marker into the parent's cached
+             * header so the next SUPER_WRITEDBHEADER migrates the on-disk
+             * byte to 0x16 without any extra re-stamp.  The byte at 0x1C
+             * is still fHasTags, so the parent will keep refreshing it;
+             * leaving the stale 0x02 bit there is harmless once readers
+             * accept either slot.                                        */
+            if( ! fNew )
+               ( ( HB_BYTE * ) &pDbf->dbfHeader )[ HB_CDXEX_HDR_MARK_OFS ]
+                  |= HB_CDXEX_HDR_MARK_BIT;
+         }
+      }
+      if( ! hb_cdxexDeriveKey( pEx ) )
+      {
+         hb_errRT_BASE( EG_OPEN, 2005,
+            "Key derivation failed (crypto primitive unavailable)",
+            "DBFCDXEX_OPEN", 0 );
+         return HB_FAILURE;
+      }
+
+      /* Password sanity check (ADS-like "invalid password" detection).
+       * Every DBF record starts with a deletion flag: 0x20 (' ', live) or
+       * 0x2A ('*', deleted).  Decrypt byte 0 of the first few records;
+       * accept the key if AT LEAST ONE decrypts to a valid flag.
+       *
+       * Why "any" rather than "all": shared-mode appends in the DBF parent
+       * can leave byte 0 of fresh records as a plain 0x20 on disk (the
+       * blank-record write bypasses our encrypt hook in some paths).  With
+       * the correct key, those byte 0s decrypt to garbage even though the
+       * rest of the record is fine.  Requiring every byte 0 to look valid
+       * would reject the correct key on such tables.
+       *
+       * False-negative rate (accept wrong key), N records checked:
+       *   N=1 : 2/256       ~ 0.78 %
+       *   N=5 : 1-(254/256)^5 of rejecting wrong key = 96.1 %   (3.9 % FN)
+       * Record 1 is almost always correctly encrypted, so in practice the
+       * check hits on record 1 for correct keys and only falls back when
+       * the table was created by a path that leaves rec 1 untouched.
+       *
+       * Tamper-DoS trade-off (ref: audit v4b, test t24): because the probe
+       * only inspects byte 0 of the first 5 records, anyone with write
+       * access to the file can flip those 5 bytes and lock out the legit
+       * owner even with the correct password -- we will reject the open
+       * with 2009 "Invalid password" in that case.  Consequence: a 2009
+       * on open no longer means strictly "wrong password", it may also
+       * mean "the deletion-flag bytes of the first 5 records have been
+       * tampered with".  This is the accepted cost of an ADS-like
+       * heuristic probe (no MAC).  Callers that need to distinguish the
+       * two cases can use CDXEX_Check(cFile, 1, NIL) first: if level-1
+       * structural check passes but USE fails with 2009, the file has
+       * probably been tampered with rather than the password being wrong.
+       */
+      if( pEx->fOnDiskEncrypted && pDbf->ulRecCount > 0 )
+      {
+         HB_ULONG   nCheck = pDbf->ulRecCount < 5 ? pDbf->ulRecCount : 5;
+         HB_ULONG   iRec;
+         HB_BOOL    fAnyValid = HB_FALSE;
+
+         for( iRec = 1; iRec <= nCheck && ! fAnyValid; iRec++ )
+         {
+            HB_BYTE    bFlag;
+            HB_FOFFSET nOfs = ( HB_FOFFSET ) pDbf->uiHeaderLen +
+                              ( HB_FOFFSET ) ( iRec - 1 ) *
+                              ( HB_FOFFSET ) pDbf->uiRecordLen;
+
+            if( hb_fileReadAt( pDbf->pDataFile, &bFlag, 1, nOfs ) != 1 )
+               break;
+
+            HB_CDXEX_DECRYPT( pEx, &bFlag, 1,
+                              HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) iRec );
+
+            if( bFlag == ' ' || bFlag == '*' )
+               fAnyValid = HB_TRUE;
+         }
+
+         if( ! fAnyValid )
+         {
+            SELF_CLOSE( pArea );
+            hb_errRT_BASE( EG_OPEN, 2009,
+               "Invalid password", "DBFCDXEX_OPEN", 0 );
+            return HB_FAILURE;
+         }
+      }
    }
    return errCode;
 }
 
-/* create: activate crypto; set fOnDiskEncrypted before SUPER_CREATE so that
- * hb_cdxexWriteDBHeader (called from within SUPER_CREATE) will stamp byte 28 */
+/* create: activate crypto, generate random salt, derive key, then delegate.
+ * fOnDiskEncrypted is set BEFORE SUPER_CREATE so hb_cdxexWriteDBHeader
+ * (called from within SUPER_CREATE) will stamp the salt + marker bit.      */
 static HB_ERRCODE hb_cdxexCreate( AREAP pArea, LPDBOPENINFO pOpenInfo )
 {
    LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
 
    hb_cdxexActivateCrypto( pEx );
-   if( pEx->fCryptoActive )
+   if( pEx->pEngine && pEx->szPendPass[ 0 ] )
+   {
+      hb_cdxexGenRandom( pEx->aSalt, HB_CDXEX_HDR_SALT_LEN );
       pEx->fOnDiskEncrypted = HB_TRUE;
+      if( ! hb_cdxexDeriveKey( pEx ) )
+      {
+         pEx->fOnDiskEncrypted = HB_FALSE;
+         hb_errRT_BASE( EG_CREATE, 2005,
+            "Key derivation failed (crypto primitive unavailable)",
+            "DBFCDXEX_CREATE", 0 );
+         return HB_FAILURE;
+      }
+   }
    return SUPER_CREATE( pArea, pOpenInfo );
 }
 
-/* writeDBHeader: after the parent writes the DBF header (which may reset
- * byte 28), re-stamp the encryption marker if live crypto is active.     */
+/* writeDBHeader: with the marker at 0x16 and mirrored into the parent's
+ * cached dbfHeader, every SUPER_WRITEDBHEADER already carries salt+marker on
+ * disk, so no re-stamp is needed in the steady state.  On the very first
+ * header write of a freshly CREATEd table, however, the cache has not yet
+ * been poked (hb_cdxexHdrMarker is only called from CDXEX_EncryptTable or
+ * from here) -- so we restamp defensively.  Also keeps the invariant in the
+ * rare path where some caller wrote into the cache bypassing our mirror.  */
 static HB_ERRCODE hb_cdxexWriteDBHeader( AREAP pArea )
 {
    LPCDXEXAREA pEx     = ( LPCDXEXAREA ) pArea;
    HB_ERRCODE  errCode = SUPER_WRITEDBHEADER( pArea );
 
    if( errCode == HB_SUCCESS && pEx->fCryptoActive && pEx->fOnDiskEncrypted )
-      hb_cdxexHdrMarker( &pEx->cdxarea.dbfarea, HB_TRUE );
+      hb_cdxexHdrMarker( pEx, HB_TRUE );
    return errCode;
 }
 
@@ -651,11 +1030,123 @@ static HB_ERRCODE hb_cdxexClose( AREAP pArea )
    HB_ERRCODE  errCode = SUPER_CLOSE( pArea );
 
    pEx->pEngine          = NULL;
-   memset( pEx->aKey, 0, sizeof( pEx->aKey ) );
+   memset( pEx->aKey,  0, sizeof( pEx->aKey  ) );
+   memset( pEx->aSalt, 0, sizeof( pEx->aSalt ) );
+   pEx->ullSaltNonce     = 0;
+   pEx->szPendPass[ 0 ]  = '\0';
    pEx->fCryptoActive    = HB_FALSE;
    pEx->fOnDiskEncrypted = HB_FALSE;
+   pEx->fRecClear        = HB_FALSE;
+   pEx->pDecBuf          = NULL;
+   pEx->ulDecRec         = 0;
 
    return errCode;
+}
+
+/* pack: reject on encrypted tables.  A correct implementation would need
+ * decrypt-all -> parent pack -> re-encrypt-all with a fresh salt; until
+ * that lands, refuse rather than silently corrupt (records past the first
+ * end up unreadable because the parent reshuffles disk offsets which
+ * desynchronizes the nonce = base + recno mapping).                       */
+static HB_ERRCODE hb_cdxexPack( AREAP pArea )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   if( pEx->fOnDiskEncrypted )
+   {
+      hb_errRT_BASE( EG_UNSUPPORTED, 2010,
+         "PACK is not supported on encrypted DBFCDXEX tables",
+         "DBFCDXEX_PACK", 0 );
+      return HB_FAILURE;
+   }
+   return SUPER_PACK( pArea );
+}
+
+/* Helper: given a destination work area reference, is it a live DBFCDXEX
+ * area with an active crypto key ready to encrypt what we write?           */
+static HB_BOOL hb_cdxexDstIsEncrypted( AREAP pDstArea )
+{
+   if( pDstArea && pDstArea->rddID == s_cdxexRddId )
+   {
+      LPCDXEXAREA pDst = ( LPCDXEXAREA ) pDstArea;
+      return pDst->fCryptoActive && pDst->fOnDiskEncrypted;
+   }
+   return HB_FALSE;
+}
+
+/* trans: block COPY TO / APPEND FROM from writing an encrypted table to a
+ * plain destination.  The caller must explicitly open/create the dest via
+ * DBFCDXEX + DbfcdxexSetup to get an encrypted copy.
+ *
+ * Also strip DBTF_PUTREC from the transfer flags when either side is
+ * encrypted.  The DBF fast-path sets DBTF_PUTREC on same-RDD no-memo
+ * copies and then copies the raw record bytes via GETREC -> PUTREC with
+ * a non-NULL buffer.  Our GETREC does not decrypt, so the ciphertext of
+ * the source would be handed to the destination's PUTREC which would
+ * then encrypt it a second time with a different salt/nonce -- the
+ * resulting file decrypts to garbage and the v4 open probe raises 2009
+ * "Invalid password".  (Audit v4b t17/t21 reproduced natively on MSVC64,
+ * confirming the symptom is not Wine-specific as previously assumed in
+ * doc/decisions-postponed.md section 8.)  Forcing the field-by-field
+ * path routes each value through getValue/putValue, which decrypt and
+ * re-encrypt correctly via hb_cdxexEnsureDecrypted + putRec goCold.    */
+static HB_ERRCODE hb_cdxexTrans( AREAP pArea, LPDBTRANSINFO pTransInfo )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   if( pEx->fOnDiskEncrypted &&
+       pTransInfo && ! hb_cdxexDstIsEncrypted( pTransInfo->lpaDest ) )
+   {
+      hb_errRT_BASE( EG_UNSUPPORTED, 2011,
+         "COPY TO / APPEND FROM would write encrypted data in clear; "
+         "open the destination via DBFCDXEX and call DbfcdxexSetup first",
+         "DBFCDXEX_TRANS", 0 );
+      return HB_FAILURE;
+   }
+   if( pTransInfo &&
+       ( pEx->fOnDiskEncrypted ||
+         hb_cdxexDstIsEncrypted( pTransInfo->lpaDest ) ) )
+      pTransInfo->uiFlags &= ~DBTF_PUTREC;
+   return SUPER_TRANS( pArea, pTransInfo );
+}
+
+static HB_ERRCODE hb_cdxexTransRec( AREAP pArea, LPDBTRANSINFO pTransInfo )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   if( pEx->fOnDiskEncrypted &&
+       pTransInfo && ! hb_cdxexDstIsEncrypted( pTransInfo->lpaDest ) )
+   {
+      hb_errRT_BASE( EG_UNSUPPORTED, 2011,
+         "COPY TO / APPEND FROM would write encrypted data in clear; "
+         "open the destination via DBFCDXEX and call DbfcdxexSetup first",
+         "DBFCDXEX_TRANSREC", 0 );
+      return HB_FAILURE;
+   }
+   if( pTransInfo &&
+       ( pEx->fOnDiskEncrypted ||
+         hb_cdxexDstIsEncrypted( pTransInfo->lpaDest ) ) )
+      pTransInfo->uiFlags &= ~DBTF_PUTREC;
+   return SUPER_TRANSREC( pArea, pTransInfo );
+}
+
+/* sort: SORT TO <plain destination> on an encrypted source is the same
+ * leak as COPY TO -- reject symmetrically.  SORT TO an encrypted dest
+ * delegates to the parent (which routes through trans/transRec).          */
+static HB_ERRCODE hb_cdxexSort( AREAP pArea, LPDBSORTINFO pSortInfo )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   if( pEx->fOnDiskEncrypted && pSortInfo &&
+       ! hb_cdxexDstIsEncrypted( pSortInfo->dbtri.lpaDest ) )
+   {
+      hb_errRT_BASE( EG_UNSUPPORTED, 2012,
+         "SORT TO would write encrypted data in clear; open the "
+         "destination via DBFCDXEX and call DbfcdxexSetup first",
+         "DBFCDXEX_SORT", 0 );
+      return HB_FAILURE;
+   }
+   return SUPER_SORT( pArea, pSortInfo );
 }
 
 /* ======================================================================
@@ -694,7 +1185,7 @@ static const RDDFUNCS cdxexTable =
    ( DBENTRYP_SVL )   NULL,  /* getVarLen      */
    ( DBENTRYP_V )     NULL,  /* goCold         */
    ( DBENTRYP_V )     NULL,  /* goHot          */
-   ( DBENTRYP_P )     NULL,  /* putRec         */
+   ( DBENTRYP_P )     hb_cdxexPutRec,          /* putRec         */
    ( DBENTRYP_SI )    hb_cdxexPutValue,        /* putValue       */
    ( DBENTRYP_V )     NULL,  /* recall         */
    ( DBENTRYP_ULP )   NULL,  /* recCount       */
@@ -714,11 +1205,11 @@ static const RDDFUNCS cdxexTable =
    ( DBENTRYP_SP )    hb_cdxexStructSize, /* structSize */
    ( DBENTRYP_CP )    NULL,               /* sysName    */
    ( DBENTRYP_VEI )   NULL,               /* dbEval     */
-   ( DBENTRYP_V )     NULL,               /* pack       */
+   ( DBENTRYP_V )     hb_cdxexPack,       /* pack       */
    ( DBENTRYP_LSP )   NULL,               /* packRec    */
-   ( DBENTRYP_VS )    NULL,               /* sort       */
-   ( DBENTRYP_VT )    NULL,               /* trans      */
-   ( DBENTRYP_VT )    NULL,               /* transRec   */
+   ( DBENTRYP_VS )    hb_cdxexSort,       /* sort       */
+   ( DBENTRYP_VT )    hb_cdxexTrans,      /* trans      */
+   ( DBENTRYP_VT )    hb_cdxexTransRec,   /* transRec   */
    ( DBENTRYP_V )     NULL,               /* zap        */
 
    /* Relational Methods */
@@ -866,39 +1357,76 @@ HB_CALL_ON_STARTUP_END( _hb_dbfcdxex_rdd_init_ )
    ====================================================================== */
 
 /*
- * DbfcdxexSetup( cEngine, cPassword ) -> NIL
+ * DbfcdxexSetup( cPassword ) -> NIL
  *
- * Must be called immediately before USE ... VIA 'DBFCDXEX' or
- * dbCreate(..., 'DBFCDXEX').  The pending state is consumed (cleared)
- * by the first subsequent open/create on a DBFCDXEX area.
+ * Sets the application-wide "general" password used by subsequent USE /
+ * dbCreate calls on DBFCDXEX areas that do not carry an explicit
+ * per-table password.  Sticky: survives across opens until replaced or
+ * explicitly cleared (call with no args).
  *
- * To clear a pending setup (e.g. on error before USE), call with no args.
- */
+ * Engine is always "aes256" since v1.0 (the only shipped engine).
+ *
+ * Raises EG_ARG (subcode 2008) if called with an empty / non-string
+ * password.  Call with no args to clear the general password.             */
 HB_FUNC( DBFCDXEXSETUP )
 {
-   const char * szEngine = hb_parc( 1 );
-   const char * szPass   = hb_parc( 2 );
+   if( hb_pcount() == 0 )
+   {
+      s_szGeneralPass[ 0 ] = '\0';
+      return;
+   }
 
-   if( szEngine && *szEngine )
    {
-      hb_strncpy( s_szPendingEngine, szEngine,
-                  sizeof( s_szPendingEngine ) - 1 );
-      hb_strncpy( s_szPendingPass, szPass ? szPass : "",
-                  sizeof( s_szPendingPass ) - 1 );
+      const char * szPass = hb_parc( 1 );
+
+      if( ! szPass || ! *szPass )
+      {
+         hb_errRT_BASE( EG_ARG, 2008,
+            "Password is required and must be non-empty",
+            "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+         return;
+      }
+
+      hb_strncpy( s_szGeneralPass, szPass,
+                  sizeof( s_szGeneralPass ) - 1 );
    }
-   else
+}
+
+/*
+ * DbfcdxexSetPendingPass( cPassword ) -> NIL
+ *
+ * Arms a one-shot override consumed by the next USE/CREATE on a DBFCDXEX
+ * area.  Used by the "USE ... PASSWORD <pw>" #command (dbfcdxex.ch) to
+ * open a single table with a key other than the general one.  Do NOT call
+ * directly from application code -- use the clause.
+ *
+ * Raises EG_ARG (subcode 2008) on empty / non-string password.            */
+HB_FUNC( DBFCDXEXSETPENDINGPASS )
+{
+   const char * szPass = hb_parc( 1 );
+
+   if( ! szPass || ! *szPass )
    {
-      s_szPendingEngine[ 0 ] = '\0';
-      s_szPendingPass[ 0 ]   = '\0';
+      hb_errRT_BASE( EG_ARG, 2008,
+         "Password is required and must be non-empty",
+         "DbfcdxexSetPendingPass", HB_ERR_ARGS_BASEPARAMS );
+      return;
    }
+
+   hb_strncpy( s_szPendingPass, szPass,
+               sizeof( s_szPendingPass ) - 1 );
 }
 
 /* ======================================================================
    PART 10 - Table management API (similar to AdsEncryptTable / AdsIsTableEncrypted)
 
-   Marker: byte 28 (0-indexed) in the DBF header is unused by DBFCDX.
-   We write 0xCE there to flag on-disk DBFCDXEX encryption.  Both the
-   encrypt and decrypt functions write/clear this byte atomically.
+   On-disk marker (Fase 2 "ADS-like"):
+     - Salt (10 B) stored at header bytes 0x0C..0x15 (DBF "reserved" zone
+       that the parent never consults semantically).
+     - Encrypted flag = bit 0x02 at byte 28, OR-merged via read-modify-
+       write so bit 0x01 (fHasTags / production CDX) is preserved.
+     - bVersion stays 0x03 (plain DBF) -- we deliberately avoid 0x06 (SIX)
+       to keep the DBF parent from activating its own SIX-crypt code path.
 
    CDX indexes: EncryptTable and DecryptTable CLOSE and DELETE all open
    CDX files.  The caller must rebuild indexes after either operation.
@@ -916,12 +1444,78 @@ static HB_BOOL hb_cdxexCurArea( LPCDXEXAREA * ppEx )
    return HB_FALSE;
 }
 
-/* Helper: read/write the single marker byte in the DBF header */
-static HB_BOOL hb_cdxexHdrMarker( DBFAREAP pDbf, HB_BOOL bSet )
+/* Helper: stamp (or clear) the on-disk ADS-like markers.
+ *   bSet == HB_TRUE  : writes salt into bytes 0x0C..0x15 and ORs bit 0x02 on
+ *                       byte 0x16 (reserved; never touched by parent writer).
+ *   bSet == HB_FALSE : zeroes the salt bytes and clears bit 0x02 at both the
+ *                       new (0x16) and legacy (0x1C) marker slots so that a
+ *                       table being switched to plaintext leaves no trace of
+ *                       the old marker.
+ * Also pokes the parent's cached dbfHeader image at the same offset so every
+ * subsequent SUPER_WRITEDBHEADER carries our marker without any window where
+ * the on-disk byte goes back to 0 between the parent write and our restamp. */
+static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet )
 {
-   HB_BYTE b = bSet ? HB_CDXEX_HDR_CRYPT_MAGIC : 0;
-   return hb_fileWriteAt( pDbf->pDataFile, &b, 1,
-                          ( HB_FOFFSET ) HB_CDXEX_HDR_CRYPT_OFS ) == 1;
+   DBFAREAP pDbf = &pEx->cdxarea.dbfarea;
+   HB_BYTE  salt[ HB_CDXEX_HDR_SALT_LEN ];
+   HB_BYTE  b;
+   HB_BYTE *pCached;
+
+   if( ! pDbf->pDataFile )
+      return HB_FALSE;
+
+   if( bSet )
+      memcpy( salt, pEx->aSalt, HB_CDXEX_HDR_SALT_LEN );
+   else
+      memset( salt, 0, HB_CDXEX_HDR_SALT_LEN );
+
+   if( hb_fileWriteAt( pDbf->pDataFile, salt, HB_CDXEX_HDR_SALT_LEN,
+                       ( HB_FOFFSET ) HB_CDXEX_HDR_SALT_OFS )
+       != HB_CDXEX_HDR_SALT_LEN )
+      return HB_FALSE;
+
+   if( hb_fileReadAt( pDbf->pDataFile, &b, 1,
+                      ( HB_FOFFSET ) HB_CDXEX_HDR_MARK_OFS ) != 1 )
+      return HB_FALSE;
+
+   if( bSet )
+      b |=   HB_CDXEX_HDR_MARK_BIT;
+   else
+      b &= ~ HB_CDXEX_HDR_MARK_BIT;
+
+   if( hb_fileWriteAt( pDbf->pDataFile, &b, 1,
+                       ( HB_FOFFSET ) HB_CDXEX_HDR_MARK_OFS ) != 1 )
+      return HB_FALSE;
+
+   /* Mirror into the cached header image so SUPER_WRITEDBHEADER rewrites
+    * do not drop our marker (and, in fact, carry it even before our hook
+    * fires).  Accessing the struct as a raw byte buffer is safe: it's
+    * exactly 32 bytes laid out to match the on-disk header. */
+   pCached = ( HB_BYTE * ) &pDbf->dbfHeader;
+   memcpy( pCached + HB_CDXEX_HDR_SALT_OFS, salt, HB_CDXEX_HDR_SALT_LEN );
+   if( bSet )
+      pCached[ HB_CDXEX_HDR_MARK_OFS ] |= HB_CDXEX_HDR_MARK_BIT;
+   else
+   {
+      pCached[ HB_CDXEX_HDR_MARK_OFS ]        &= ~ HB_CDXEX_HDR_MARK_BIT;
+      pCached[ HB_CDXEX_HDR_MARK_OFS_LEGACY ] &= ~ HB_CDXEX_HDR_MARK_BIT;
+   }
+
+   /* When clearing, also wipe the legacy marker slot on disk so a formerly
+    * encrypted table that we just decrypted does not look encrypted to tools
+    * that still peek at 0x1C. */
+   if( ! bSet )
+   {
+      if( hb_fileReadAt( pDbf->pDataFile, &b, 1,
+                         ( HB_FOFFSET ) HB_CDXEX_HDR_MARK_OFS_LEGACY ) == 1 )
+      {
+         b &= ~ HB_CDXEX_HDR_MARK_BIT;
+         hb_fileWriteAt( pDbf->pDataFile, &b, 1,
+                         ( HB_FOFFSET ) HB_CDXEX_HDR_MARK_OFS_LEGACY );
+      }
+   }
+
+   return HB_TRUE;
 }
 
 /* Helper: close all CDX index files attached to this area and delete them
@@ -960,8 +1554,9 @@ static void hb_cdxexDropIndexes( AREAP pArea )
 /*
  * CDXEX_IsTableEncrypted( [cFile] ) → .T. / .F.
  *
- * If cFile is given, opens the file directly and reads byte 28 — no open
+ * If cFile is given, opens the file directly and reads the header — no open
  * work area required.  Without cFile, reads from the current work area.
+ * Accepts the marker at byte 0x16 (current format) or byte 0x1C (legacy).
  */
 HB_FUNC( CDXEX_ISTABLEENCRYPTED )
 {
@@ -975,7 +1570,7 @@ HB_FUNC( CDXEX_ISTABLEENCRYPTED )
       if( hFH != FS_ERROR )
       {
          if( hb_fsReadAt( hFH, hdr, 32, 0 ) == 32 )
-            bResult = ( hdr[ HB_CDXEX_HDR_CRYPT_OFS ] == HB_CDXEX_HDR_CRYPT_MAGIC );
+            bResult = ( HB_CDXEX_HDR_HAS_MARK( hdr ) );
          hb_fsClose( hFH );
       }
    }
@@ -988,10 +1583,507 @@ HB_FUNC( CDXEX_ISTABLEENCRYPTED )
          pDbf = ( DBFAREAP ) pArea;
          if( pDbf->pDataFile &&
              hb_fileReadAt( pDbf->pDataFile, hdr, 32, 0 ) == 32 )
-            bResult = ( hdr[ HB_CDXEX_HDR_CRYPT_OFS ] == HB_CDXEX_HDR_CRYPT_MAGIC );
+            bResult = ( HB_CDXEX_HDR_HAS_MARK( hdr ) );
       }
    }
    hb_retl( bResult );
+}
+
+/*
+ * CDXEX_IsOurSign( [cFile] ) → .T. / .F.
+ *
+ * Returns .T. only when the table looks encrypted by DBFCDXEX specifically:
+ *   - bit 0x02 is set at byte 0x16 (current) or 0x1C (legacy), AND
+ *   - bytes 0x0C..0x15 (10 reserved DBF-spec bytes) are not all zero —
+ *     that zone holds our random salt; ADS and other engines leave it 0.
+ *
+ * Note: a table created by another engine that happens to also set bit 0x02
+ * AND write random data to the reserved zone could still cause a false
+ * positive, but that combination is highly unlikely in practice.
+ */
+HB_FUNC( CDXEX_ISOURSIGN )
+{
+   const char * szFile  = hb_parc( 1 );
+   HB_BYTE      hdr[ 32 ];
+   HB_BOOL      bRead   = HB_FALSE;
+   HB_BOOL      bResult = HB_FALSE;
+
+   if( szFile && *szFile )
+   {
+      HB_FHANDLE hFH = hb_fsOpen( szFile, FO_READ | FO_DENYNONE );
+      if( hFH != FS_ERROR )
+      {
+         bRead = ( hb_fsReadAt( hFH, hdr, 32, 0 ) == 32 );
+         hb_fsClose( hFH );
+      }
+   }
+   else
+   {
+      AREAP    pArea = ( AREAP ) hb_rddGetCurrentWorkAreaPointer();
+      DBFAREAP pDbf;
+      if( pArea )
+      {
+         pDbf = ( DBFAREAP ) pArea;
+         if( pDbf->pDataFile )
+            bRead = ( hb_fileReadAt( pDbf->pDataFile, hdr, 32, 0 ) == 32 );
+      }
+   }
+
+   if( bRead &&
+       HB_CDXEX_HDR_HAS_MARK( hdr ) )
+   {
+      int  i;
+      for( i = 0; i < HB_CDXEX_HDR_SALT_LEN; i++ )
+      {
+         if( hdr[ HB_CDXEX_HDR_SALT_OFS + i ] != 0 )
+         {
+            bResult = HB_TRUE;
+            break;
+         }
+      }
+   }
+   hb_retl( bResult );
+}
+
+/* -------------- CDXEX_Check( cFile, [nLevel=2], [cPass] ) --------------
+ *
+ *   nLevel = 1  structural only (no password needed)
+ *   nLevel = 2  structural + crypto probe (requires password if encrypted)
+ *
+ * Returns a hash:
+ *   "lOk"       lOk,              aggregate verdict
+ *   "nLevel"    level actually run,
+ *   "nRecords"  nRecs declared in header (0 if header unreadable),
+ *   "nErrors"   count of issues found,
+ *   "aMsgs"     array of strings describing each issue.
+ *
+ * Does NOT open a work area — reads the file raw.  Safe to call on any
+ * .dbf; returns lOk == .F. if the file isn't a DBF at all.
+ *
+ * Limits: with no MAC we cannot detect byte-flips inside a record.  The
+ * crypto probe only verifies that the key opens the first/last few deletion
+ * flags AND that field bytes of record 1 look plausible for their type.    */
+
+static HB_BOOL s_cdxexAllZero( const HB_BYTE * p, HB_SIZE n )
+{
+   HB_SIZE i;
+   for( i = 0; i < n; i++ )
+      if( p[ i ] != 0 )
+         return HB_FALSE;
+   return HB_TRUE;
+}
+
+/* Validate the on-disk field buffer against the declared type.  Only flags
+ * values that *cannot* occur in a well-formed DBF -- blanks are always OK. */
+static HB_BOOL s_cdxexFieldLooksValid( char cType, const HB_BYTE * pBuf,
+                                       HB_USHORT uiLen )
+{
+   HB_USHORT i;
+   HB_BOOL   fAllSpace = HB_TRUE;
+
+   if( uiLen == 0 )
+      return HB_TRUE;
+
+   for( i = 0; i < uiLen; i++ )
+      if( pBuf[ i ] != ' ' && pBuf[ i ] != 0 )
+      { fAllSpace = HB_FALSE; break; }
+   if( fAllSpace )
+      return HB_TRUE;   /* blank is a legal value for every type */
+
+   switch( cType )
+   {
+      case 'N': case 'F':
+         for( i = 0; i < uiLen; i++ )
+         {
+            HB_BYTE b = pBuf[ i ];
+            if( ! ( ( b >= '0' && b <= '9' ) ||
+                    b == ' ' || b == '.' || b == '-' || b == '+' ||
+                    b == 'E' || b == 'e' ) )
+               return HB_FALSE;
+         }
+         return HB_TRUE;
+
+      case 'D':
+         if( uiLen != 8 )
+            return HB_FALSE;
+         for( i = 0; i < 8; i++ )
+            if( pBuf[ i ] < '0' || pBuf[ i ] > '9' )
+               return HB_FALSE;
+         return HB_TRUE;
+
+      case 'L':
+         if( uiLen != 1 )
+            return HB_FALSE;
+         {
+            HB_BYTE b = pBuf[ 0 ];
+            return b == 'T' || b == 't' || b == 'Y' || b == 'y' ||
+                   b == 'F' || b == 'f' || b == 'N' || b == 'n' ||
+                   b == '?' || b == ' ';
+         }
+
+      default:   /* 'C', 'M', 'V', 'Q', 'P', 'G', 'B' — too liberal to check */
+         return HB_TRUE;
+   }
+}
+
+HB_FUNC( CDXEX_CHECK )
+{
+   const char *   szFile  = hb_parc( 1 );
+   int            nLevel  = hb_parnidef( 2, 2 );
+   const char *   szPass  = hb_parc( 3 );
+   PHB_ITEM       pResult = hb_hashNew( NULL );
+   PHB_ITEM       pMsgs   = hb_itemArrayNew( 0 );
+   HB_BOOL        fOk     = HB_TRUE;
+   int            nErr    = 0;
+   HB_ULONG       nRecs   = 0;
+   HB_FHANDLE     hFH;
+   HB_BYTE        hdr[ 32 ];
+   HB_BYTE *      pFldDef = NULL;
+   HB_USHORT      uiHdrLen, uiRecLen, uiFldCnt = 0;
+   HB_FOFFSET     nFSize;
+   HB_BYTE        bVer;
+
+   #define ERRMSG( s )   do { hb_itemPutCConst( pTmp, ( s ) ); \
+                              hb_arrayAdd( pMsgs, pTmp ); \
+                              nErr++; fOk = HB_FALSE; } while( 0 )
+   PHB_ITEM pTmp = hb_itemNew( NULL );
+
+   if( nLevel < 1 ) nLevel = 1;
+   if( nLevel > 2 ) nLevel = 2;
+
+   if( ! szFile || ! *szFile )
+   {
+      ERRMSG( "no file specified" );
+      goto done;
+   }
+
+   hFH = hb_fsOpen( szFile, FO_READ | FO_DENYNONE );
+   if( hFH == FS_ERROR )
+   {
+      ERRMSG( "cannot open file" );
+      goto done;
+   }
+
+   nFSize = hb_fsSeekLarge( hFH, 0, FS_END );
+   hb_fsSeek( hFH, 0, FS_SET );
+
+   if( nFSize < 32 || hb_fsReadAt( hFH, hdr, 32, 0 ) != 32 )
+   {
+      ERRMSG( "file too small or unreadable header" );
+      hb_fsClose( hFH );
+      goto done;
+   }
+
+   /* ----- Level 1: structural checks on 32-byte header + field defs ----- */
+
+   bVer   = hdr[ 0 ];
+   nRecs  = ( HB_ULONG ) hdr[ 4 ] |
+            ( ( HB_ULONG ) hdr[ 5 ] << 8 ) |
+            ( ( HB_ULONG ) hdr[ 6 ] << 16 ) |
+            ( ( HB_ULONG ) hdr[ 7 ] << 24 );
+   uiHdrLen = ( HB_USHORT ) ( hdr[ 8 ] | ( hdr[ 9 ] << 8 ) );
+   uiRecLen = ( HB_USHORT ) ( hdr[ 10 ] | ( hdr[ 11 ] << 8 ) );
+
+   if( bVer != 0x03 && bVer != 0x30 && bVer != 0x31 && bVer != 0x32 &&
+       bVer != 0x83 && bVer != 0xF5 && bVer != 0xFB )
+      ERRMSG( "unknown DBF version byte" );
+
+   if( uiHdrLen < 33 || ( uiHdrLen - 32 ) % 32 < 1 )
+      ERRMSG( "header length not a multiple of 32" );
+   else
+      uiFldCnt = ( HB_USHORT ) ( ( uiHdrLen - 32 - 1 ) / 32 );
+
+   if( uiRecLen == 0 )
+      ERRMSG( "record length is zero" );
+
+   /* file size consistency (header + nRecs * recLen, optional 0x1A terminator) */
+   if( uiHdrLen > 0 && uiRecLen > 0 )
+   {
+      HB_FOFFSET nExp = ( HB_FOFFSET ) uiHdrLen +
+                        ( HB_FOFFSET ) nRecs * ( HB_FOFFSET ) uiRecLen;
+      if( nFSize < nExp || nFSize > nExp + 1 )
+         ERRMSG( "file size does not match header + record_count * record_len" );
+   }
+
+   /* read + validate each field descriptor, sum lengths */
+   if( uiFldCnt > 0 && uiHdrLen > 32 )
+   {
+      HB_SIZE   nFldArea = ( HB_SIZE ) uiFldCnt * 32;
+      HB_USHORT iFld;
+      HB_ULONG  ulSumLen = 1;   /* deletion flag */
+
+      pFldDef = ( HB_BYTE * ) hb_xgrab( nFldArea );
+      if( hb_fsReadAt( hFH, pFldDef, nFldArea, 32 ) != nFldArea )
+         ERRMSG( "cannot read field descriptors" );
+      else
+      {
+         for( iFld = 0; iFld < uiFldCnt; iFld++ )
+         {
+            const HB_BYTE * pF = pFldDef + iFld * 32;
+            char  cType = ( char ) pF[ 11 ];
+            HB_BYTE bLen = pF[ 16 ];
+            if( pF[ 0 ] == 0 )
+               ERRMSG( "field name is empty" );
+            if( cType != 'C' && cType != 'N' && cType != 'F' &&
+                cType != 'D' && cType != 'L' && cType != 'M' &&
+                cType != 'V' && cType != 'Q' && cType != 'P' &&
+                cType != 'G' && cType != 'B' && cType != 'Y' &&
+                cType != 'T' && cType != 'I' && cType != '@' && cType != '+' )
+               ERRMSG( "field has unknown type" );
+            ulSumLen += bLen;
+         }
+         if( ulSumLen != uiRecLen )
+            ERRMSG( "sum of field lengths does not match record length" );
+      }
+   }
+
+   /* FPT consistency (if .fpt sibling exists and table has memo fields) */
+   {
+      char *     szFpt = hb_strdup( szFile );
+      HB_SIZE    nL    = strlen( szFpt );
+      HB_FHANDLE hFpt;
+      if( nL >= 4 ) { szFpt[ nL - 3 ] = 'f'; szFpt[ nL - 2 ] = 'p';
+                      szFpt[ nL - 1 ] = 't'; }
+      hFpt = hb_fsOpen( szFpt, FO_READ | FO_DENYNONE );
+      if( hFpt != FS_ERROR )
+      {
+         HB_BYTE  fpthdr[ 8 ];
+         if( hb_fsReadAt( hFpt, fpthdr, 8, 0 ) == 8 )
+         {
+            HB_ULONG ulNextBlk = ( ( HB_ULONG ) fpthdr[ 0 ] << 24 ) |
+                                 ( ( HB_ULONG ) fpthdr[ 1 ] << 16 ) |
+                                 ( ( HB_ULONG ) fpthdr[ 2 ] << 8 )  |
+                                 ( HB_ULONG ) fpthdr[ 3 ];
+            HB_USHORT uiBlkSz  = ( HB_USHORT ) ( ( fpthdr[ 6 ] << 8 ) | fpthdr[ 7 ] );
+            HB_FOFFSET nFptSize = hb_fsSeekLarge( hFpt, 0, FS_END );
+            if( uiBlkSz == 0 || ( uiBlkSz & 0x3F ) != 0 )
+               ERRMSG( "FPT: block size invalid (must be multiple of 64)" );
+            else if( ( HB_FOFFSET ) ulNextBlk * ( HB_FOFFSET ) uiBlkSz > nFptSize + uiBlkSz )
+               ERRMSG( "FPT: nextBlock * blockSize overflows file" );
+         }
+         else
+            ERRMSG( "FPT: unreadable header" );
+         hb_fsClose( hFpt );
+      }
+      hb_xfree( szFpt );
+   }
+
+   /* ----- Level 2: crypto probe ----- */
+
+   if( nLevel >= 2 && fOk &&
+       HB_CDXEX_HDR_HAS_MARK( hdr ) )
+   {
+      HB_BYTE   aSalt[ HB_CDXEX_HDR_SALT_LEN ];
+      HB_BYTE   aKey[ 32 ];
+      HB_ULONGLONG ullSaltNonce = 0;
+      int       i;
+
+      if( ! szPass || ! *szPass )
+         ERRMSG( "table is encrypted but no password given (level 2)" );
+      else if( s_cdxexAllZero( hdr + HB_CDXEX_HDR_SALT_OFS, HB_CDXEX_HDR_SALT_LEN ) )
+         ERRMSG( "salt zone is all zero (table marked encrypted but unsigned)" );
+      else if( ! s_aesDerive( szPass, hdr + HB_CDXEX_HDR_SALT_OFS,
+                              HB_CDXEX_HDR_SALT_LEN, aKey ) )
+         ERRMSG( "key derivation failed (BCrypt unavailable)" );
+      else
+      {
+         memcpy( aSalt, hdr + HB_CDXEX_HDR_SALT_OFS, HB_CDXEX_HDR_SALT_LEN );
+         for( i = 7; i >= 0; i-- )
+            ullSaltNonce = ( ullSaltNonce << 8 ) | ( HB_ULONGLONG ) aSalt[ i ];
+
+         /* deletion-flag probe: first N + last N records */
+         if( nRecs > 0 && uiRecLen > 0 )
+         {
+            HB_ULONG nProbe = nRecs < 5 ? nRecs : 5;
+            HB_ULONG aIdx[ 10 ];
+            HB_ULONG nIdx = 0;
+            HB_ULONG iP, nValid = 0;
+
+            for( iP = 1; iP <= nProbe; iP++ )
+               aIdx[ nIdx++ ] = iP;
+            if( nRecs > nProbe )
+            {
+               HB_ULONG nTailFrom = nRecs > 2 * nProbe ? nRecs - nProbe + 1
+                                                       : nProbe + 1;
+               for( iP = nTailFrom; iP <= nRecs && nIdx < 10; iP++ )
+                  aIdx[ nIdx++ ] = iP;
+            }
+
+            for( iP = 0; iP < nIdx; iP++ )
+            {
+               HB_BYTE   bFlag;
+               HB_FOFFSET nOfs = ( HB_FOFFSET ) uiHdrLen +
+                                 ( HB_FOFFSET ) ( aIdx[ iP ] - 1 ) *
+                                 ( HB_FOFFSET ) uiRecLen;
+               if( hb_fsReadAt( hFH, &bFlag, 1, nOfs ) != 1 )
+                  continue;
+               s_aesCtr( aKey, &bFlag, 1,
+                         ( HB_FOFFSET ) ( ( HB_ULONGLONG ) (
+                             HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) aIdx[ iP ]
+                           ) ^ ullSaltNonce ) );
+               if( bFlag == ' ' || bFlag == '*' )
+                  nValid++;
+            }
+            if( nValid == 0 )
+               ERRMSG( "crypto probe: no deletion flag decrypted to ' ' or '*' "
+                       "(wrong password or salt corrupted)" );
+            else if( uiFldCnt > 0 && pFldDef && nRecs > 0 )
+            {
+               /* decrypt record 1 in full and validate every field by type */
+               HB_BYTE * pRec = ( HB_BYTE * ) hb_xgrab( uiRecLen );
+               if( hb_fsReadAt( hFH, pRec, uiRecLen,
+                                ( HB_FOFFSET ) uiHdrLen ) == uiRecLen )
+               {
+                  HB_USHORT iFld;
+                  HB_USHORT uiOfs = 1;   /* skip deletion flag */
+                  s_aesCtr( aKey, pRec, uiRecLen,
+                            ( HB_FOFFSET ) ( ( HB_ULONGLONG ) (
+                                HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) 1
+                              ) ^ ullSaltNonce ) );
+                  for( iFld = 0; iFld < uiFldCnt; iFld++ )
+                  {
+                     const HB_BYTE * pF = pFldDef + iFld * 32;
+                     char  cType = ( char ) pF[ 11 ];
+                     HB_BYTE bLen = pF[ 16 ];
+                     if( uiOfs + bLen > uiRecLen )
+                        break;
+                     if( ! s_cdxexFieldLooksValid( cType, pRec + uiOfs, bLen ) )
+                        ERRMSG( "crypto probe: record 1 has field bytes "
+                                "inconsistent with declared type" );
+                     uiOfs += bLen;
+                  }
+               }
+               hb_xfree( pRec );
+            }
+         }
+      }
+   }
+
+   hb_fsClose( hFH );
+
+done:
+   if( pFldDef )
+      hb_xfree( pFldDef );
+
+   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "lOk" ),
+                           hb_itemPutL(      hb_itemNew( NULL ), fOk ) );
+   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "nLevel" ),
+                           hb_itemPutNI(     hb_itemNew( NULL ), nLevel ) );
+   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "nRecords" ),
+                           hb_itemPutNL(     hb_itemNew( NULL ), nRecs ) );
+   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "nErrors" ),
+                           hb_itemPutNI(     hb_itemNew( NULL ), nErr ) );
+   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "aMsgs" ), pMsgs );
+   hb_itemRelease( pMsgs );
+   hb_itemRelease( pTmp );
+   hb_itemReturnRelease( pResult );
+
+   #undef ERRMSG
+}
+
+/* Parse the memo block pointer stored in field uiFieldIdx (0-based) of the
+ * plain DBF record at pRecBuf.  Supports the two on-disk layouts DBFFPT
+ * accepts: 4-byte little-endian binary (FoxPro-ish) or 10-byte right-aligned
+ * ASCII decimal (SIX/CLIP).  Returns 0 if the field is empty/malformed.    */
+static HB_ULONG hb_cdxexMemoBlockNo( DBFAREAP pDbf, const HB_BYTE * pRecBuf,
+                                     HB_USHORT uiFieldIdx )
+{
+   LPFIELD pField = pDbf->area.lpFields + uiFieldIdx;
+   const HB_BYTE * pFieldBuf = pRecBuf + pDbf->pFieldOffset[ uiFieldIdx ];
+
+   if( pField->uiLen == 4 )
+      return HB_GET_LE_UINT32( pFieldBuf );
+
+   if( pField->uiLen == 10 && pFieldBuf[ 0 ] != 0 )
+   {
+      HB_ULONG ulBlock = 0;
+      int      k;
+      for( k = 0; k < 10; k++ )
+      {
+         HB_BYTE b = pFieldBuf[ k ];
+         if( b >= '0' && b <= '9' )
+            ulBlock = ulBlock * 10 + ( HB_ULONG ) ( b - '0' );
+         else if( b != ' ' || ulBlock )
+            return 0;
+      }
+      return ulBlock;
+   }
+   return 0;
+}
+
+/* Walk every memo field of the record in pRecBuf and encrypt (fEncrypt=TRUE)
+ * or decrypt (fEncrypt=FALSE) the payload of each FPTIT_TEXT memo block in
+ * place on the FPT file.  Only TEXT blocks are touched because:
+ *   - hb_cdxexPutValue rejects non-string memo values on encrypted tables,
+ *     so there is no round-trip for FPT tagged types (date/array/numeric);
+ *   - hb_cdxexGetValue only decrypts HB_IS_STRING results, so encrypting a
+ *     non-TEXT payload would make it unreadable without re-decrypting here
+ *     as well -- for v1 we leave non-TEXT blocks untouched.
+ * The nonce formula is the same used by hb_cdxexPutValue/GetValue so a
+ * table converted via CDXEX_EncryptTable reads identically to one populated
+ * record-by-record via REPLACE.                                            */
+static HB_BOOL hb_cdxexMemoCrypt( LPCDXEXAREA pEx, const HB_BYTE * pRecBuf,
+                                   HB_ULONG ulRecNo, HB_BOOL fEncrypt )
+{
+   DBFAREAP pDbf = &pEx->cdxarea.dbfarea;
+   HB_USHORT uiIdx;
+
+   if( ! pDbf->pMemoFile || pDbf->ulMemoBlockSize == 0 )
+      return HB_TRUE;
+
+   for( uiIdx = 0; uiIdx < pEx->cdxarea.dbfarea.area.uiFieldCount; uiIdx++ )
+   {
+      LPFIELD pField = pEx->cdxarea.dbfarea.area.lpFields + uiIdx;
+      HB_ULONG ulBlock;
+      HB_FOFFSET fOffset;
+      CDXEX_FPTBLOCK   fptBlock;
+      HB_ULONG   ulType, ulSize;
+      HB_BYTE *  pMemoBuf;
+      HB_FOFFSET payloadOfs;
+      HB_FOFFSET nNonce;
+
+      if( pField->uiType != HB_FT_MEMO &&
+          pField->uiType != HB_FT_IMAGE &&
+          pField->uiType != HB_FT_BLOB &&
+          pField->uiType != HB_FT_OLE )
+         continue;
+
+      ulBlock = hb_cdxexMemoBlockNo( pDbf, pRecBuf, uiIdx );
+      if( ulBlock == 0 )
+         continue;
+
+      fOffset = ( HB_FOFFSET ) ulBlock * ( HB_FOFFSET ) pDbf->ulMemoBlockSize;
+      if( hb_fileReadAt( pDbf->pMemoFile, &fptBlock,
+                         sizeof( CDXEX_FPTBLOCK ), fOffset ) != sizeof( CDXEX_FPTBLOCK ) )
+         return HB_FALSE;
+
+      ulType = HB_GET_BE_UINT32( fptBlock.type );
+      ulSize = HB_GET_BE_UINT32( fptBlock.size );
+      if( ulType != CDXEX_FPTIT_TEXT || ulSize == 0 )
+         continue;
+
+      pMemoBuf   = ( HB_BYTE * ) hb_xgrab( ulSize );
+      payloadOfs = fOffset + ( HB_FOFFSET ) sizeof( CDXEX_FPTBLOCK );
+      nNonce     = HB_CDXEX_MEMO_BASE +
+                   ( HB_FOFFSET ) ( ( HB_ULONGLONG ) ulRecNo << 16 ) +
+                   ( HB_FOFFSET ) ( uiIdx + 1 );
+
+      if( hb_fileReadAt( pDbf->pMemoFile, pMemoBuf, ulSize, payloadOfs ) !=
+          ( HB_SIZE ) ulSize )
+      { hb_xfree( pMemoBuf ); return HB_FALSE; }
+
+      if( fEncrypt )
+         HB_CDXEX_ENCRYPT( pEx, pMemoBuf, ulSize, nNonce );
+      else
+         HB_CDXEX_DECRYPT( pEx, pMemoBuf, ulSize, nNonce );
+
+      if( hb_fileWriteAt( pDbf->pMemoFile, pMemoBuf, ulSize, payloadOfs ) !=
+          ( HB_SIZE ) ulSize )
+      { hb_xfree( pMemoBuf ); return HB_FALSE; }
+
+      hb_xfree( pMemoBuf );
+   }
+   return HB_TRUE;
 }
 
 /*
@@ -1006,7 +2098,9 @@ HB_FUNC( CDXEX_ISTABLEENCRYPTED )
  * Side effects:
  *   - All open CDX index files are CLOSED and DELETED from disk
  *   - Caller must rebuild indexes after this call
- *   - FPT memo blocks are NOT encrypted (future enhancement)
+ *   - FPT text memo blocks are also re-encrypted in place (hb_cdxexMemoCrypt).
+ *     Non-TEXT FPT blocks (tagged date/array/numeric) are left as-is since
+ *     hb_cdxexPutValue rejects those on encrypted tables.
  */
 HB_FUNC( CDXEX_ENCRYPTTABLE )
 {
@@ -1044,7 +2138,7 @@ HB_FUNC( CDXEX_ENCRYPTTABLE )
 
    /* abort if already encrypted */
    if( hb_fileReadAt( pDbf->pDataFile, hdr, 32, 0 ) == 32 &&
-       hdr[ HB_CDXEX_HDR_CRYPT_OFS ] == HB_CDXEX_HDR_CRYPT_MAGIC )
+       HB_CDXEX_HDR_HAS_MARK( hdr ) )
    {
       hb_retl( HB_FALSE );
       return;
@@ -1056,7 +2150,29 @@ HB_FUNC( CDXEX_ENCRYPTTABLE )
    /* flush any pending RDD write before touching the file directly */
    SELF_FLUSH( ( AREAP ) pEx );
 
-   /* encrypt each record in place using direct file I/O */
+   /* Generate fresh salt and re-derive key so ciphertext reflects the new
+    * nonce.  Password must still be in pEx (retained since OPEN).         */
+   if( pEx->szPendPass[ 0 ] == '\0' )
+   {
+      hb_errRT_BASE( EG_OPEN, 2004,
+         "Password no longer available in session", "CDXEX_EncryptTable", 0 );
+      hb_retl( HB_FALSE );
+      return;
+   }
+   hb_cdxexGenRandom( pEx->aSalt, HB_CDXEX_HDR_SALT_LEN );
+   if( ! hb_cdxexDeriveKey( pEx ) )
+   {
+      hb_errRT_BASE( EG_OPEN, 2005,
+         "Key derivation failed (crypto primitive unavailable)",
+         "CDXEX_EncryptTable", 0 );
+      hb_retl( HB_FALSE );
+      return;
+   }
+
+   /* encrypt each record in place using direct file I/O; while the DBF
+    * record is still plaintext in pBuf, walk its memo fields and encrypt
+    * the corresponding FPT text blocks on disk, then encrypt and write
+    * the record itself.                                                   */
    pBuf = ( HB_BYTE * ) hb_xgrab( pDbf->uiRecordLen );
    bOk  = HB_TRUE;
 
@@ -1069,8 +2185,11 @@ HB_FUNC( CDXEX_ENCRYPTTABLE )
                          pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
       { bOk = HB_FALSE; break; }
 
-      pEx->pEngine->fn_encrypt( pEx->aKey, pBuf, pDbf->uiRecordLen,
-                                HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i );
+      if( ! hb_cdxexMemoCrypt( pEx, pBuf, i, HB_TRUE ) )
+      { bOk = HB_FALSE; break; }
+
+      HB_CDXEX_ENCRYPT( pEx, pBuf, pDbf->uiRecordLen,
+                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i );
 
       if( hb_fileWriteAt( pDbf->pDataFile, pBuf,
                           pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
@@ -1080,8 +2199,10 @@ HB_FUNC( CDXEX_ENCRYPTTABLE )
 
    if( bOk )
    {
-      hb_cdxexHdrMarker( pDbf, HB_TRUE );
+      hb_cdxexHdrMarker( pEx, HB_TRUE );
       hb_fileFlush( pDbf->pDataFile, HB_TRUE );
+      if( pDbf->pMemoFile )
+         hb_fileFlush( pDbf->pMemoFile, HB_TRUE );
       pDbf->fValidBuffer    = HB_FALSE;
       pEx->fOnDiskEncrypted = HB_TRUE;
    }
@@ -1136,7 +2257,7 @@ HB_FUNC( CDXEX_DECRYPTTABLE )
 
    /* abort if not encrypted */
    if( hb_fileReadAt( pDbf->pDataFile, hdr, 32, 0 ) != 32 ||
-       hdr[ HB_CDXEX_HDR_CRYPT_OFS ] != HB_CDXEX_HDR_CRYPT_MAGIC )
+       ! HB_CDXEX_HDR_HAS_MARK( hdr ) )
    {
       hb_retl( HB_FALSE );
       return;
@@ -1157,8 +2278,12 @@ HB_FUNC( CDXEX_DECRYPTTABLE )
                          pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
       { bOk = HB_FALSE; break; }
 
-      pEx->pEngine->fn_decrypt( pEx->aKey, pBuf, pDbf->uiRecordLen,
-                                HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i );
+      HB_CDXEX_DECRYPT( pEx, pBuf, pDbf->uiRecordLen,
+                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i );
+
+      /* record is now plaintext: parse memo pointers and decrypt FPT      */
+      if( ! hb_cdxexMemoCrypt( pEx, pBuf, i, HB_FALSE ) )
+      { bOk = HB_FALSE; break; }
 
       if( hb_fileWriteAt( pDbf->pDataFile, pBuf,
                           pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
@@ -1168,11 +2293,15 @@ HB_FUNC( CDXEX_DECRYPTTABLE )
 
    if( bOk )
    {
-      hb_cdxexHdrMarker( pDbf, HB_FALSE );
+      hb_cdxexHdrMarker( pEx, HB_FALSE );
       hb_fileFlush( pDbf->pDataFile, HB_TRUE );
+      if( pDbf->pMemoFile )
+         hb_fileFlush( pDbf->pMemoFile, HB_TRUE );
       pDbf->fValidBuffer    = HB_FALSE;
       pEx->fCryptoActive    = HB_FALSE;
       pEx->fOnDiskEncrypted = HB_FALSE;
+      memset( pEx->aSalt, 0, sizeof( pEx->aSalt ) );
+      pEx->ullSaltNonce = 0;
    }
    hb_retl( bOk );
 }
@@ -1206,7 +2335,7 @@ HB_FUNC( CDXEX_INFO )
 
    if( pDbf->pDataFile &&
        hb_fileReadAt( pDbf->pDataFile, hdr, 32, 0 ) == 32 )
-      bMarked = ( hdr[ HB_CDXEX_HDR_CRYPT_OFS ] == HB_CDXEX_HDR_CRYPT_MAGIC );
+      bMarked = ( HB_CDXEX_HDR_HAS_MARK( hdr ) );
 
    hb_snprintf( buf, sizeof( buf ),
                 "DBFCDXEX | Engine: %-8s | KeyActive: %s | OnDisk: %s | Records: %lu | Mode: %s",
