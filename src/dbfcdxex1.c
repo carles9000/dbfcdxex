@@ -21,7 +21,7 @@
  *     migrated in-place on the first header write).
  *
  * Usage (Harbour):
- *   DbfcdxexSetup( 'aes256', 'mypassword' )
+ *   DbfcdxexSetup( 'mypassword' )
  *   USE myfile VIA 'DBFCDXEX'
  *
  * This program is free software; you can redistribute it and/or modify

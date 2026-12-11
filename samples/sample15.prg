@@ -5,8 +5,7 @@
   Modified...: 2026-12-09
   Version....: 1.0.0
   Description: Multi-process concurrency battery for DBFCDXEX.
-               Implements 6 scenarios proposed by auditor Instinct
-               (2026-12-08_20-12_instinct_pla-concurrencia.md):
+               Implements 6 concurrency scenarios:
                  1. Shared reads (smoke)
                  2. Concurrent appends with RLOCK
                  3. RLOCK respect across processes
@@ -693,7 +692,7 @@ STATIC PROCEDURE S5_NoPass( cTag )
       /* no DbfcdxexSetup call - open without an active password (t02) */
       USE ( workPath( DB_TAB ) ) VIA "DBFCDXEX" SHARED NEW ALIAS cn
       lOpened := .T.
-      /* Instinct's "clau" question: can a no-password process REPLACE? */
+      /* Key question: can a no-password process REPLACE? */
       cn->( dbGoTo( 1 ) )
       IF cn->( RLock() )
          BEGIN SEQUENCE WITH {| x | Break( x ) }

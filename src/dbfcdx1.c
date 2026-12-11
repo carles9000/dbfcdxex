@@ -6,6 +6,8 @@
  * Copyright 2003 Przemyslaw Czerpak <druzus@priv.onet.pl> - all code except
  * hb_cdxTagDoIndex and related hb_cdxSort* rewritten.
  * Copyright 2004 Przemyslaw Czerpak <druzus@priv.onet.pl> - rest of code rewritten
+ * Copyright 2026 Carles Aubia <carles9000@gmail.com> - search for #ifdef HB_CDXEX blocks
+ * Copyright 2026 Claude Code (IA)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -1116,6 +1118,7 @@ static void hb_cdxIndexPageWrite( LPCDXINDEX pIndex, HB_ULONG ulPage,
       hb_errInternal( 9102, "hb_cdxIndexPageWrite on not locked index file.", NULL, NULL );
    hb_cdxIndexLockFlush( pIndex );
 
+/* DBFCDXEX: encrypt index page before write */
 #ifdef HB_CDXEX
    {
       HB_BYTE * pEncBuf = ( HB_BYTE * ) hb_xgrab( nSize );
@@ -1152,9 +1155,12 @@ static void hb_cdxIndexPageRead( LPCDXINDEX pIndex, HB_ULONG ulPage,
    if( hb_fileReadAt( pIndex->pFile, pBuffer, nSize,
                       hb_cdxFilePageOffset( pIndex, ulPage ) ) != nSize )
       hb_errInternal( EDBF_READ, "hb_cdxIndexPageRead: Read index page failed.", NULL, NULL );
+
+/* DBFCDXEX: decrypt index page after read */
 #ifdef HB_CDXEX
    CDXEX_PAGE_DECRYPT( pIndex, pBuffer, nSize, ulPage );
 #endif
+
 #ifdef HB_CDX_DBGUPDT
    cdxReadNO++;
 #endif
@@ -10022,6 +10028,7 @@ static const RDDFUNCS cdxTable =
 #  define HB_CDXRDD  "DBFCDX"
 #endif
 
+/* DBFCDXEX: registration disabled in CDXEX mode, done by dbfcdxex1.c */
 #ifndef HB_CDXEX
 
 HB_FUNC_STATIC( _GETFUNCTABLE )

@@ -14,9 +14,8 @@
                and the v4 probe rejected reopen with 2009.
   Usage      : go_msvc64 sample11
   Notes      : Expected: "5 total | 5 passed | 0 failed".
-               Instinct auditor (2026-12-08) raised t26 after the
-               initial fix; the strip also tanca SORT TO, this test
-               locks in both paths.
+               t26 was raised after the initial fix; the strip also
+               closes SORT TO, this test locks in both paths.
  -----------------------------------------------------------*/
 
 #include "dbfcdxex.ch"
@@ -73,7 +72,7 @@ PROCEDURE Main()
    LOCAL lSortDataOk := .F.
 
    OutStd( "=== t17/t21/t26 regression (encrypted->encrypted, no memo) ===" + hb_eol() )
-   OutStd( "Audit v4b + Instinct 2026-12-08" + hb_eol() + hb_eol() )
+   OutStd( "Audit v4b 2026-12-08" + hb_eol() + hb_eol() )
 
    cleanup()
 

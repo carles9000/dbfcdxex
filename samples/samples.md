@@ -247,16 +247,3 @@ SEEK, delete/recall, and encryption verification.
 
 Expected: `106 tests, 0 errors`.
 
----
-
-## browse - Interactive TBrowse over an encrypted table
-
-**Build & run:** `go_msvc64 browse` / `go_mingw64 browse` / `./go_gcc.sh browse`
-
-Full-screen TBrowse on an encrypted table with all common field types
-except memo (C/N/D/L). SET DELETED OFF + SET DATE ITALIAN. Creates and
-encrypts `data/browse.dbf` on first run (password: `Browse123`).
-
-Keys: F6 insert, F7 delete/recall, F8 lock/unlock record, F9 filter
-(Harbour expression, empty clears), Enter edit cell, Esc exit. Bottom
-panel: record n/total, deleted flag, lock state + locks held, key legend.
