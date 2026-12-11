@@ -93,15 +93,20 @@ All samples are in `samples/`. Each one is self-contained.
 
 ---
 
-## ❗ Building
+## ⚙️ Building
 
 Requirements:
+
 - [Harbour](https://harbour.github.io/) (`c:\harbour`)
-- Visual Studio 2022 Community (MSVC64)
+
+
+   - MSVC64 (Windows)
+   - MINGW64 (Windows)
+   - GCC (Linux)
 
 ---
 
-## 💬 "Yesterday, we were building worlds; today, we’re just supervising their creation." 
+## 💬 *"Yesterday, we were building worlds; today, we’re just supervising their creation."*
 
 What started as a simple experiment to see where AI is at has ended up blurring my entire identity as a coder. Honestly, it’s a trip—seeing the lifework of legends like Bruno Cantero, Horacio Roldan, and Przemysław swallowed up and outdone by a system in just a few hours. It gives you this inevitable sense of vertigo.
 
