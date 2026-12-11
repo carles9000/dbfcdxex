@@ -44,6 +44,7 @@ CDXEX_IsTableEncrypted()       // .T. / .F. — reads on-disk marker
 CDXEX_IsOurSign()              // .T. if encrypted by DBFCDXEX (marker + salt)
 CDXEX_Check( cFile, nLevel )   // integrity check: level 1=structural, 2=crypto probe
 CDXEX_Info()                   // diagnostic string: engine, key state, record count
+CDXEX_Version()                // DBFCDXEX library version string (e.g. "1.0")
 ```
 
 | Error code | Meaning |
@@ -79,9 +80,9 @@ All samples are in `samples/`. Each one is self-contained.
 | `sample12` | Defensive error regression: PACK, COPY plain, bad password, etc. |
 | `sample13` | Benchmark baseline: plain DBFCDX vs DBFCDXEX |
 | `sample14` | End-to-end benchmark v1.0. Arg `[N]`, default 100 000 |
-| `sample16` | Append-in-clear regression (TBrowse context). Verifies that `dbAppend()` writes encrypted even when the lazy-decrypt cache is hot (`fRecClear=TRUE`) from prior `getValue` calls. 3 scenarios: SHARED + EXCLUSIVE + append+FIELDPUT+append. Expected: `3 total | 3 passed | 0 failed`. |
-| `sample17` | RDD-level coverage (full-coverage plan). `FIELDGET_FILE`/`FIELDPUT_FILE` on encrypted memo raise 2014; `Deleted()` is correct after a fresh `dbGoTo` without a prior `FIELDGET`; `ZAP` preserves salt+marker (wrong password still rejected afterwards); `PACK` compacts, keeps data readable and re-encrypts with a fresh salt. Expected: `10 total | 10 passed | 0 failed`. |
 | `sample15` | Multi-process concurrency battery: 6 scenarios of concurrent appends, RLOCK, password probe and CDX integrity |
+| `sample16` | Append-in-clear regression: `dbAppend()` writes encrypted even with hot lazy-decrypt cache (TBrowse context) |
+| `sample17` | RDD-level coverage: memo file I/O rejection, `Deleted()` after `dbGoTo`, `ZAP`/`PACK` preserve salt+marker |
 | `rddtest`  | Full regression suite: 106 tests, 0 errors |
 
 ### 🔔 rddtest in detail
