@@ -185,6 +185,58 @@ Verifies the 0x16 marker fix: s2/s6 were failing ~4% (native) / ~16%
 
 ---
 
+## sample16 - Append-in-clear regression (TBrowse context)
+
+**Build & run:** `go_msvc64 sample16`
+
+Regression test for the bug where `dbAppend()` wrote the new record in
+clear (all `0x20`) when a TBrowse-style getValue loop had left the
+lazy-decrypt cache hot (`fRecClear=TRUE`) just before the append.
+
+Root cause: `SUPER_APPEND`'s internal `goCold` called `putRec` with
+`fRecClear=TRUE` → encrypted the blank; then our hook encrypted again
+with the same nonce → XOR stream cipher cancelled → plaintext on disk.
+
+Fix: `hb_cdxexAppend` forces `fRecClear=FALSE` before `SUPER_APPEND`
+so only the hook encrypts, once.
+
+Three scenarios: SHARED (original bug), EXCLUSIVE (guard), and
+`append + FIELDPUT + append` (regression for the naive first fix that
+flushed the previous record in clear). Expected: `3 total | 3 passed | 0 failed`.
+
+---
+
+## sample17 - RDD-level coverage (full-coverage plan)
+
+**Build & run:** `go_msvc64 sample17`
+
+Regression battery for the RDD entries at the DBFCDXEX level that used
+to delegate silently to the parent (DBFCDX) with ambiguous or unsafe
+semantics on encrypted tables. Covers both defensive refusals and a
+complete working `PACK` on encrypted data.
+
+Scenarios:
+- `FIELDGET_FILE` / `FIELDPUT_FILE` on an encrypted memo raise error
+  BASE/2014 (memo file I/O would bypass the memo encryption hook).
+- `Deleted()` right after `dbGoTo` (without any prior `FIELDGET`)
+  returns the correct deletion flag, not a stale ciphertext byte
+  from `pRecord[0]`. Verified via the `deleted` hook that calls
+  `hb_cdxexEnsureDecrypted` before delegating.
+- `ZAP` preserves the salt + marker in the header, so reopening with
+  a wrong password still raises 2009 afterwards.
+- `PACK` compacts an encrypted table: 20 records, 5 deleted, PACK,
+  then `RecCount()==15`, every surviving record is readable with the
+  original password, and the raw bytes on disk contain no literal
+  `"Pack-NNN"` marker (confirms re-encrypt with a fresh salt + nonce).
+
+Expected: `10 total | 10 passed | 0 failed`.
+
+Companion error codes: 2014 (memo file I/O refused), 2015 (`getRec`
+refused), 2016 (interrupted PACK, `.pack.lock` sidecar detected at
+open).
+
+---
+
 ## rddtest - Full RDD test suite (106 tests)
 
 **Build & run:** `go_msvc64 rddtest`
@@ -194,3 +246,17 @@ Complete regression suite against DBFCDXEX, based on Harbour core
 SEEK, delete/recall, and encryption verification.
 
 Expected: `106 tests, 0 errors`.
+
+---
+
+## browse - Interactive TBrowse over an encrypted table
+
+**Build & run:** `go_msvc64 browse` / `go_mingw64 browse` / `./go_gcc.sh browse`
+
+Full-screen TBrowse on an encrypted table with all common field types
+except memo (C/N/D/L). SET DELETED OFF + SET DATE ITALIAN. Creates and
+encrypts `data/browse.dbf` on first run (password: `Browse123`).
+
+Keys: F6 insert, F7 delete/recall, F8 lock/unlock record, F9 filter
+(Harbour expression, empty clears), Enter edit cell, Esc exit. Bottom
+panel: record n/total, deleted flag, lock state + locks held, key legend.

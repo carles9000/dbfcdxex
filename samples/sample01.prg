@@ -71,6 +71,7 @@ PROCEDURE Main()
    ?
    ? "Run sample02 to read the encrypted table."
 
+   dbCloseAll()
    inkey(0)
 
 RETURN

@@ -49,10 +49,13 @@ CDXEX_Info()                   // diagnostic string: engine, key state, record c
 | Error code | Meaning |
 |---|---|
 | 2009 | Invalid password (deletion-flag probe failed at open) |
-| 2010 | PACK not supported on encrypted table |
+| 2010 | PACK: requires EXCLUSIVE + read/write on encrypted table |
 | 2011 | COPY TO / APPEND FROM would leak plaintext |
 | 2012 | SORT TO would leak plaintext |
 | 2013 | Non-string memo value on encrypted table |
+| 2014 | Memo file I/O (`FIELDGET_FILE` / `FIELDPUT_FILE`) not supported on encrypted table |
+| 2015 | Raw record access (`getRec`) not supported on encrypted table |
+| 2016 | Interrupted PACK detected (`.pack.lock` sidecar present) — restore backup |
 
 ---
 
@@ -76,7 +79,10 @@ All samples are in `samples/`. Each one is self-contained.
 | `sample12` | Defensive error regression: PACK, COPY plain, bad password, etc. |
 | `sample13` | Benchmark baseline: plain DBFCDX vs DBFCDXEX |
 | `sample14` | End-to-end benchmark v1.0. Arg `[N]`, default 100 000 |
-| `sample15` | Multi-process concurrency battery. 6 scenarios exercising concurrent appends, RLOCK, password probe under write, and CDX integrity under concurrent index writes. Stress-tested at **K=100** (303 checks) on both MSVC64 and Wine with 0 failures. Validates the 2026-12-09 marker fix (pre-fix failure rate: ~4% native, ~16% Wine).| 
+| `sample15` | Multi-process concurrency battery. 6 scenarios exercising concurrent appends, RLOCK, password probe under write, and CDX integrity under concurrent index writes. Stress-tested at **K=100** (303 checks) on both MSVC64 and Wine with 0 failures. Validates the 2026-12-09 marker fix (pre-fix failure rate: ~4% native, ~16% Wine).|
+| `sample16` | Append-in-clear regression (TBrowse context). Verifies that `dbAppend()` writes encrypted even when the lazy-decrypt cache is hot (`fRecClear=TRUE`) from prior `getValue` calls. 3 scenarios: SHARED + EXCLUSIVE + append+FIELDPUT+append. Expected: `3 total | 3 passed | 0 failed`. |
+| `sample17` | RDD-level coverage (full-coverage plan). `FIELDGET_FILE`/`FIELDPUT_FILE` on encrypted memo raise 2014; `Deleted()` is correct after a fresh `dbGoTo` without a prior `FIELDGET`; `ZAP` preserves salt+marker (wrong password still rejected afterwards); `PACK` compacts, keeps data readable and re-encrypts with a fresh salt. Expected: `10 total | 10 passed | 0 failed`. |
+| `browse`   | Interactive full-screen TBrowse on an encrypted table (C/N/D/L). In-cell edit (Enter), insert (F6), delete/recall (F7), record lock/unlock (F8), filter (F9). Info panel: record counter, deleted flag, lock state + locks held, key legend |
 | `rddtest`  | Full regression suite: 106 tests, 0 errors |
 
 ### 🔔 rddtest in detail
@@ -91,9 +97,7 @@ All samples are in `samples/`. Each one is self-contained.
 
 Requirements:
 - [Harbour](https://harbour.github.io/) (`c:\harbour`)
-   - MSVC64 (Windows)  
-   - MINGW64 (Windows)  
-   - GCC (Linux) 
+- Visual Studio 2022 Community (MSVC64)
 
 ---
 

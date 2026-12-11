@@ -82,6 +82,7 @@ PROCEDURE Main()
 
    IF FILE( DB_FILE ) ; FERASE( DB_FILE ) ; ENDIF
 
+   dbCloseAll()
    inkey(0)
 
 RETURN

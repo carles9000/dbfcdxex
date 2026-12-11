@@ -90,6 +90,7 @@ PROCEDURE Main()
    ?
    ? "Run sample03 to decrypt the table back to plain."
 
+   dbCloseAll()
    inkey(0)
 
 RETURN

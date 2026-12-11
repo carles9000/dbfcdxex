@@ -954,7 +954,7 @@ STATIC PROCEDURE cleanWork( lRemoveDir )
    HB_SYMBOL_UNUSED( lRemoveDir )
 
    IF hb_DirExists( WORK_DIR )
-      aFiles := Directory( WORK_DIR + hb_ps() + "*.*" )
+      aFiles := Directory( WORK_DIR + hb_ps() + "*" )
       FOR EACH aFile IN aFiles
          IF ! ( aFile[ 1 ] == "." .OR. aFile[ 1 ] == ".." )
             FERASE( workPath( aFile[ 1 ] ) )

@@ -142,6 +142,8 @@ typedef struct _CDXEXAREA
  * and transparently migrated on the first header write.
  *
  * bVersion stays 0x03 (plain DBF) so parent dbf1.c does not auto-trigger SIX. */
+#define HB_CDXEX_VERSION        "1.0"
+
 #define HB_CDXEX_HDR_SALT_OFS   0x0C
 #define HB_CDXEX_HDR_SALT_LEN   10
 #define HB_CDXEX_HDR_MARK_OFS   0x16
@@ -172,6 +174,11 @@ static void hb_cdxexApplyDecrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
                                   HB_SIZE nSize, HB_ULONG ulPage );
 static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet );
 static HB_ERRCODE hb_cdxexWriteDBHeader( AREAP pArea );
+static void hb_cdxexDropIndexes( AREAP pArea );
+static HB_BOOL hb_cdxexMemoCrypt( LPCDXEXAREA pEx, const HB_BYTE * pRecBuf,
+                                   HB_ULONG ulRecNo, HB_BOOL fEncrypt );
+
+#define HB_CDXEX_PACK_LOCK_EXT  ".pack.lock"
 
 /* Macros expanded inside dbfcdx1.c when HB_CDXEX is defined.             */
 #define CDXEX_PAGE_ENCRYPT( pIdx, pBuf, nSz, ulPg ) \
@@ -604,15 +611,42 @@ static char s_szPendingPass[ 256 ] = "";
 #define SUPERTABLE  ( &cdxexSuper )
 
 /* append: SUPER creates a blank record (spaces) and may flush it to disk
- * in shared mode BEFORE our putRec has consistent state.  To avoid a
- * CLEAR-blank being left on disk, we forcibly re-encrypt pRecord after
- * SUPER_APPEND completes and overwrite the disk slot with ciphertext.
- * fRecClear is set to FALSE so the next field access decrypts (once). */
+ * in shared mode BEFORE our hook runs.  Two state-machine problems:
+ *
+ *  (1) TBrowse bug: if getValue left fRecClear=TRUE (stale lazy-decrypt
+ *      cache for the OLD record), SUPER_APPEND's internal goCold on the
+ *      NEW blank record calls putRec with fRecClear=TRUE => encrypts the
+ *      blank, then our hook encrypts again => double-encrypt with same
+ *      nonce => stream cipher cancels => 0x20 in clear on disk.
+ *
+ *  (2) Pending-FIELDPUT bug (regression of the naive fix): if the current
+ *      record has uncommitted FIELDPUT data (fRecClear=TRUE from putValue,
+ *      fRecordChanged=TRUE), blindly resetting fRecClear=FALSE before
+ *      SUPER_APPEND makes putRec skip encryption on the flush of the
+ *      PREVIOUS record => previous record written in clear.
+ *
+ * Fix: flush any pending changes to the CURRENT record first (so they get
+ * encrypted with the correct nonce), THEN reset fRecClear so the goCold on
+ * the NEW blank record inside SUPER_APPEND does not encrypt prematurely;
+ * our hook encrypts the new record once after SUPER_APPEND completes. */
 static HB_ERRCODE hb_cdxexAppend( AREAP pArea, HB_BOOL bUnLockAll )
 {
    LPCDXEXAREA pEx     = ( LPCDXEXAREA ) pArea;
    DBFAREAP    pDbf    = &pEx->cdxarea.dbfarea;
    HB_ERRCODE  errCode;
+
+   if( pEx->fCryptoActive && pEx->fOnDiskEncrypted )
+   {
+      if( pDbf->fRecordChanged )
+      {
+         errCode = SELF_GOCOLD( pArea );
+         if( errCode != HB_SUCCESS )
+            return errCode;
+      }
+      pEx->fRecClear = HB_FALSE;
+      pEx->pDecBuf   = NULL;
+      pEx->ulDecRec  = 0;
+   }
 
    errCode = SUPER_APPEND( pArea, bUnLockAll );
 
@@ -879,6 +913,27 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
    HB_ERRCODE  errCode;
    HB_BYTE     hdr[ 32 ];
 
+   /* Detect an interrupted PACK: the .pack.lock sidecar is only present
+    * if a previous DBFCDXEX_PACK crashed before completing re-encryption.
+    * Refuse to open rather than read half-encrypted records. */
+   if( pOpenInfo && pOpenInfo->abName )
+   {
+      HB_SIZE nLen  = strlen( pOpenInfo->abName );
+      char *  szLck = ( char * ) hb_xgrab( nLen + strlen( HB_CDXEX_PACK_LOCK_EXT ) + 1 );
+      memcpy( szLck, pOpenInfo->abName, nLen );
+      strcpy( szLck + nLen, HB_CDXEX_PACK_LOCK_EXT );
+      if( hb_fileExists( szLck, NULL ) )
+      {
+         hb_xfree( szLck );
+         hb_errRT_BASE( EG_OPEN, 2016,
+            "DBFCDXEX_PACK was interrupted; table may be inconsistent. "
+            "Restore from backup and delete the .pack.lock sidecar.",
+            "DBFCDXEX_OPEN", 0 );
+         return HB_FAILURE;
+      }
+      hb_xfree( szLck );
+   }
+
    hb_cdxexActivateCrypto( pEx );
    errCode = SUPER_OPEN( pArea, pOpenInfo );
    if( errCode == HB_SUCCESS && pEx->pEngine && pEx->szPendPass[ 0 ] )
@@ -1043,23 +1098,186 @@ static HB_ERRCODE hb_cdxexClose( AREAP pArea )
    return errCode;
 }
 
-/* pack: reject on encrypted tables.  A correct implementation would need
- * decrypt-all -> parent pack -> re-encrypt-all with a fresh salt; until
- * that lands, refuse rather than silently corrupt (records past the first
- * end up unreadable because the parent reshuffles disk offsets which
- * desynchronizes the nonce = base + recno mapping).                       */
+/* pack on encrypted table (Sprint 2): the parent compacts by moving
+ * records to lower slots, which desynchronises nonce = base + recno.
+ * Strategy: decrypt-all-in-place -> clear fOnDiskEncrypted -> SUPER_PACK
+ * -> generate fresh salt + re-derive key -> re-encrypt-all with new
+ * nonce -> set fOnDiskEncrypted + marker.  All indexes are dropped from
+ * disk (same contract as EncryptTable/DecryptTable); caller must reindex.
+ *
+ * Crash safety: a sidecar .pack.lock file is created before any
+ * destructive write and removed only on successful completion.  If the
+ * process crashes mid-pack, the .lock remains -- hb_cdxexOpen detects
+ * it and raises 2016 so the operator can restore a backup rather than
+ * read a half-encrypted table. */
+
+static char * hb_cdxexPackLockName( DBFAREAP pDbf )
+{
+   PHB_ITEM  pFileName;
+   HB_SIZE   nLen;
+   char *    szLock;
+   const char * szBase;
+
+   if( ! pDbf->szDataFileName )
+      return NULL;
+   szBase = pDbf->szDataFileName;
+   nLen   = strlen( szBase );
+   szLock = ( char * ) hb_xgrab( nLen + strlen( HB_CDXEX_PACK_LOCK_EXT ) + 1 );
+   memcpy( szLock, szBase, nLen );
+   strcpy( szLock + nLen, HB_CDXEX_PACK_LOCK_EXT );
+   HB_SYMBOL_UNUSED( pFileName );
+   return szLock;
+}
+
 static HB_ERRCODE hb_cdxexPack( AREAP pArea )
 {
-   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+   LPCDXEXAREA  pEx  = ( LPCDXEXAREA ) pArea;
+   DBFAREAP     pDbf = &pEx->cdxarea.dbfarea;
+   HB_BYTE *    pBuf = NULL;
+   HB_ULONG     i;
+   HB_FOFFSET   nOfs;
+   HB_ERRCODE   errCode = HB_SUCCESS;
+   char *       szLock  = NULL;
+   PHB_FILE     pLock   = NULL;
 
-   if( pEx->fOnDiskEncrypted )
+   if( ! pEx->fOnDiskEncrypted )
+      return SUPER_PACK( pArea );
+
+   if( pDbf->fShared )
    {
-      hb_errRT_BASE( EG_UNSUPPORTED, 2010,
-         "PACK is not supported on encrypted DBFCDXEX tables",
+      hb_errRT_BASE( EG_SHARED, 2010,
+         "PACK requires EXCLUSIVE open on encrypted DBFCDXEX tables",
          "DBFCDXEX_PACK", 0 );
       return HB_FAILURE;
    }
-   return SUPER_PACK( pArea );
+   if( pDbf->fReadonly )
+   {
+      hb_errRT_BASE( EG_READONLY, 2010,
+         "PACK requires read/write access", "DBFCDXEX_PACK", 0 );
+      return HB_FAILURE;
+   }
+
+   if( SELF_GOCOLD( pArea ) != HB_SUCCESS )
+      return HB_FAILURE;
+
+   SELF_FLUSH( pArea );
+   hb_cdxexDropIndexes( pArea );
+
+   szLock = hb_cdxexPackLockName( pDbf );
+   if( szLock )
+   {
+      pLock = hb_fileExtOpen( szLock, NULL,
+                              FO_READWRITE | FO_EXCLUSIVE | FXO_TRUNCATE,
+                              NULL, NULL );
+      if( pLock )
+      {
+         const char * szMsg = "DBFCDXEX pack in progress -- do not open\n";
+         hb_fileWriteAt( pLock, szMsg, strlen( szMsg ), 0 );
+         hb_fileClose( pLock );
+      }
+   }
+
+   pBuf = ( HB_BYTE * ) hb_xgrab( pDbf->uiRecordLen );
+
+   /* Phase 1: decrypt every slot in place with the OLD salt/key */
+   for( i = 1; i <= pDbf->ulRecCount; i++ )
+   {
+      nOfs = ( HB_FOFFSET ) pDbf->uiHeaderLen +
+             ( HB_FOFFSET ) ( i - 1 ) * ( HB_FOFFSET ) pDbf->uiRecordLen;
+
+      if( hb_fileReadAt( pDbf->pDataFile, pBuf,
+                         pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
+      { errCode = HB_FAILURE; break; }
+
+      HB_CDXEX_DECRYPT( pEx, pBuf, pDbf->uiRecordLen,
+                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i );
+
+      if( ! hb_cdxexMemoCrypt( pEx, pBuf, i, HB_FALSE ) )
+      { errCode = HB_FAILURE; break; }
+
+      if( hb_fileWriteAt( pDbf->pDataFile, pBuf,
+                          pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
+      { errCode = HB_FAILURE; break; }
+   }
+
+   if( errCode == HB_SUCCESS )
+   {
+      HB_BOOL bPrevOnDisk = pEx->fOnDiskEncrypted;
+
+      /* Phase 2: let SUPER_PACK work on cleartext.  Clear the on-disk
+       * flag so our writeDBHeader hook does NOT re-stamp the marker,
+       * and so SUPER_PUTREC does not re-encrypt record moves. */
+      pEx->fOnDiskEncrypted = HB_FALSE;
+      pDbf->fValidBuffer    = HB_FALSE;
+      pEx->fRecClear        = HB_FALSE;
+      pEx->pDecBuf          = NULL;
+      pEx->ulDecRec         = 0;
+
+      /* Also wipe the cached marker bit in dbfHeader so SUPER_WRITEDBHEADER
+       * (called from inside SUPER_PACK) does not echo it back to disk. */
+      ( ( HB_BYTE * ) &pDbf->dbfHeader )[ HB_CDXEX_HDR_MARK_OFS ]
+         &= ( HB_BYTE ) ~HB_CDXEX_HDR_MARK_BIT;
+
+      errCode = SUPER_PACK( pArea );
+
+      /* Phase 3: new salt + re-derive key, then re-encrypt every slot
+       * with nonce based on the NEW recno. */
+      if( errCode == HB_SUCCESS )
+      {
+         hb_cdxexGenRandom( pEx->aSalt, HB_CDXEX_HDR_SALT_LEN );
+         if( ! hb_cdxexDeriveKey( pEx ) )
+            errCode = HB_FAILURE;
+      }
+
+      if( errCode == HB_SUCCESS )
+      {
+         for( i = 1; i <= pDbf->ulRecCount; i++ )
+         {
+            nOfs = ( HB_FOFFSET ) pDbf->uiHeaderLen +
+                   ( HB_FOFFSET ) ( i - 1 ) * ( HB_FOFFSET ) pDbf->uiRecordLen;
+
+            if( hb_fileReadAt( pDbf->pDataFile, pBuf,
+                               pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
+            { errCode = HB_FAILURE; break; }
+
+            if( ! hb_cdxexMemoCrypt( pEx, pBuf, i, HB_TRUE ) )
+            { errCode = HB_FAILURE; break; }
+
+            HB_CDXEX_ENCRYPT( pEx, pBuf, pDbf->uiRecordLen,
+                              HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i );
+
+            if( hb_fileWriteAt( pDbf->pDataFile, pBuf,
+                                pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
+            { errCode = HB_FAILURE; break; }
+         }
+      }
+
+      if( errCode == HB_SUCCESS )
+      {
+         pEx->fOnDiskEncrypted = HB_TRUE;
+         hb_cdxexHdrMarker( pEx, HB_TRUE );
+         hb_fileFlush( pDbf->pDataFile, HB_TRUE );
+         if( pDbf->pMemoFile )
+            hb_fileFlush( pDbf->pMemoFile, HB_TRUE );
+         pDbf->fValidBuffer = HB_FALSE;
+         pEx->fRecClear     = HB_FALSE;
+         pEx->pDecBuf       = NULL;
+         pEx->ulDecRec      = 0;
+      }
+      else
+         pEx->fOnDiskEncrypted = bPrevOnDisk;  /* best-effort restore */
+   }
+
+   hb_xfree( pBuf );
+
+   if( szLock )
+   {
+      if( errCode == HB_SUCCESS )
+         hb_fileDelete( szLock );
+      hb_xfree( szLock );
+   }
+
+   return errCode;
 }
 
 /* Helper: given a destination work area reference, is it a live DBFCDXEX
@@ -1130,6 +1348,97 @@ static HB_ERRCODE hb_cdxexTransRec( AREAP pArea, LPDBTRANSINFO pTransInfo )
    return SUPER_TRANSREC( pArea, pTransInfo );
 }
 
+/* getValueFile / putValueFile: FIELDGET_FILE / FIELDPUT_FILE bypass
+ * get/putValue and talk to the FPT memo directly, so the parent would
+ * write the file content in CLEAR into the memo block (or read raw
+ * ciphertext into a user file).  Until we implement a transparent
+ * encrypt/decrypt path through here, refuse symmetrically with 2014. */
+static HB_ERRCODE hb_cdxexGetValueFile( AREAP pArea, HB_USHORT uiIndex,
+                                        const char * szFile, HB_USHORT uiMode )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   if( pEx->fOnDiskEncrypted )
+   {
+      hb_errRT_BASE( EG_UNSUPPORTED, 2014,
+         "Memo file I/O (FIELDGET_FILE) is not supported on encrypted "
+         "DBFCDXEX tables; use FIELDGET and write the decrypted value",
+         "DBFCDXEX_GETVALUEFILE", 0 );
+      return HB_FAILURE;
+   }
+   return SUPER_GETVALUEFILE( pArea, uiIndex, szFile, uiMode );
+}
+
+static HB_ERRCODE hb_cdxexPutValueFile( AREAP pArea, HB_USHORT uiIndex,
+                                        const char * szFile, HB_USHORT uiMode )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   if( pEx->fOnDiskEncrypted )
+   {
+      hb_errRT_BASE( EG_UNSUPPORTED, 2014,
+         "Memo file I/O (FIELDPUT_FILE) is not supported on encrypted "
+         "DBFCDXEX tables; read the file into a string and use FIELDPUT",
+         "DBFCDXEX_PUTVALUEFILE", 0 );
+      return HB_FAILURE;
+   }
+   return SUPER_PUTVALUEFILE( pArea, uiIndex, szFile, uiMode );
+}
+
+/* getRec: Harbour calls SELF_GETREC( area, NULL ) internally as a
+ * "make sure the record buffer is loaded" primitive (dbf1.c, dbfcdx1.c
+ * CDX indexing path).  That internal probe must succeed, otherwise
+ * CDX index ops hang or fail.  Only refuse the EXTERNAL variant
+ * (pBuffer != NULL) that would hand the ambiguous raw pRecord to the
+ * caller (possibly ciphertext, possibly clear from the lazy-decrypt
+ * cache).  For the NULL probe, delegate to the parent. */
+static HB_ERRCODE hb_cdxexGetRec( AREAP pArea, HB_BYTE ** pBuffer )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   if( pBuffer != NULL && pEx->fOnDiskEncrypted )
+   {
+      hb_errRT_BASE( EG_UNSUPPORTED, 2015,
+         "Raw record access (getRec) is not supported on encrypted "
+         "DBFCDXEX tables; use FIELDGET to read individual fields",
+         "DBFCDXEX_GETREC", 0 );
+      return HB_FAILURE;
+   }
+   return SUPER_GETREC( pArea, pBuffer );
+}
+
+/* deleted / deleteRec / recall: the parent reads/writes pRecord[0]
+ * directly ('*' marker).  Must guarantee pRecord is in CLEAR state
+ * before the parent touches that byte, otherwise we see or write a
+ * ciphertext byte.  deleted() is read-only; deleteRec / recall mutate
+ * pRecord[0] and mark it dirty => putRec will re-encrypt on goCold. */
+static HB_ERRCODE hb_cdxexDeleted( AREAP pArea, HB_BOOL * pDeleted )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   if( pEx->fCryptoActive && pEx->fOnDiskEncrypted )
+      hb_cdxexEnsureDecrypted( pEx );
+   return SUPER_DELETED( pArea, pDeleted );
+}
+
+static HB_ERRCODE hb_cdxexDeleteRec( AREAP pArea )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   if( pEx->fCryptoActive && pEx->fOnDiskEncrypted )
+      hb_cdxexEnsureDecrypted( pEx );
+   return SUPER_DELETE( pArea );
+}
+
+static HB_ERRCODE hb_cdxexRecall( AREAP pArea )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   if( pEx->fCryptoActive && pEx->fOnDiskEncrypted )
+      hb_cdxexEnsureDecrypted( pEx );
+   return SUPER_RECALL( pArea );
+}
+
 /* sort: SORT TO <plain destination> on an encrypted source is the same
  * leak as COPY TO -- reject symmetrically.  SORT TO an encrypted dest
  * delegates to the parent (which routes through trans/transRec).          */
@@ -1173,21 +1482,21 @@ static const RDDFUNCS cdxexTable =
    ( DBENTRYP_VF )    NULL,                    /* addField       */
    ( DBENTRYP_B )     hb_cdxexAppend,          /* append         */
    ( DBENTRYP_I )     NULL,                    /* createFields   */
-   ( DBENTRYP_V )     NULL,                    /* deleteRec      */
-   ( DBENTRYP_BP )    NULL,                    /* deleted        */
+   ( DBENTRYP_V )     hb_cdxexDeleteRec,       /* deleteRec      */
+   ( DBENTRYP_BP )    hb_cdxexDeleted,         /* deleted        */
    ( DBENTRYP_SP )    NULL,                    /* fieldCount     */
    ( DBENTRYP_VF )    NULL,                    /* fieldDisplay   */
    ( DBENTRYP_SSI )   NULL,                    /* fieldInfo      */
    ( DBENTRYP_SCP )   NULL,                    /* fieldName      */
    ( DBENTRYP_V )     NULL,                    /* flush          */
-   ( DBENTRYP_PP )    NULL,                    /* getRec         */
+   ( DBENTRYP_PP )    hb_cdxexGetRec,          /* getRec         */
    ( DBENTRYP_SI )    hb_cdxexGetValue,        /* getValue       */
    ( DBENTRYP_SVL )   NULL,  /* getVarLen      */
    ( DBENTRYP_V )     NULL,  /* goCold         */
    ( DBENTRYP_V )     NULL,  /* goHot          */
    ( DBENTRYP_P )     hb_cdxexPutRec,          /* putRec         */
    ( DBENTRYP_SI )    hb_cdxexPutValue,        /* putValue       */
-   ( DBENTRYP_V )     NULL,  /* recall         */
+   ( DBENTRYP_V )     hb_cdxexRecall,          /* recall         */
    ( DBENTRYP_ULP )   NULL,  /* recCount       */
    ( DBENTRYP_ISI )   NULL,  /* recInfo        */
    ( DBENTRYP_ULP )   NULL,  /* recNo          */
@@ -1261,9 +1570,9 @@ static const RDDFUNCS cdxexTable =
    /* Memofile functions */
    ( DBENTRYP_V )     NULL,  /* closeMemFile  */
    ( DBENTRYP_VO )    NULL,  /* createMemFile */
-   ( DBENTRYP_SCCS )  NULL,  /* getValueFile  */
-   ( DBENTRYP_VO )    NULL,  /* openMemFile   */
-   ( DBENTRYP_SCCS )  NULL,  /* putValueFile  */
+   ( DBENTRYP_SCCS )  hb_cdxexGetValueFile,   /* getValueFile  */
+   ( DBENTRYP_VO )    NULL,                   /* openMemFile   */
+   ( DBENTRYP_SCCS )  hb_cdxexPutValueFile,   /* putValueFile  */
 
    /* Database file header handling */
    ( DBENTRYP_V )     NULL,                       /* readDBHeader  */
@@ -1651,11 +1960,11 @@ HB_FUNC( CDXEX_ISOURSIGN )
  *   nLevel = 2  structural + crypto probe (requires password if encrypted)
  *
  * Returns a hash:
- *   "lOk"       lOk,              aggregate verdict
- *   "nLevel"    level actually run,
- *   "nRecords"  nRecs declared in header (0 if header unreadable),
- *   "nErrors"   count of issues found,
- *   "aMsgs"     array of strings describing each issue.
+ *   "success"   aggregate verdict (logical),
+ *   "level"     level actually run,
+ *   "records"   nRecs declared in header (0 if header unreadable),
+ *   "errors"    count of issues found,
+ *   "msgs"      array of strings describing each issue.
  *
  * Does NOT open a work area — reads the file raw.  Safe to call on any
  * .dbf; returns lOk == .F. if the file isn't a DBF at all.
@@ -1892,7 +2201,12 @@ HB_FUNC( CDXEX_CHECK )
             ullSaltNonce = ( ullSaltNonce << 8 ) | ( HB_ULONGLONG ) aSalt[ i ];
 
          /* deletion-flag probe: first N + last N records */
-         if( nRecs > 0 && uiRecLen > 0 )
+         if( nRecs == 0 )
+         {
+            hb_itemPutCConst( pTmp, "empty table -- password not verifiable" );
+            hb_arrayAdd( pMsgs, pTmp );
+         }
+         else if( uiRecLen > 0 )
          {
             HB_ULONG nProbe = nRecs < 5 ? nRecs : 5;
             HB_ULONG aIdx[ 10 ];
@@ -1925,8 +2239,7 @@ HB_FUNC( CDXEX_CHECK )
                   nValid++;
             }
             if( nValid == 0 )
-               ERRMSG( "crypto probe: no deletion flag decrypted to ' ' or '*' "
-                       "(wrong password or salt corrupted)" );
+               ERRMSG( "Invalid password" );
             else if( uiFldCnt > 0 && pFldDef && nRecs > 0 )
             {
                /* decrypt record 1 in full and validate every field by type */
@@ -1965,15 +2278,15 @@ done:
    if( pFldDef )
       hb_xfree( pFldDef );
 
-   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "lOk" ),
+   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "success" ),
                            hb_itemPutL(      hb_itemNew( NULL ), fOk ) );
-   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "nLevel" ),
+   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "level" ),
                            hb_itemPutNI(     hb_itemNew( NULL ), nLevel ) );
-   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "nRecords" ),
+   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "records" ),
                            hb_itemPutNL(     hb_itemNew( NULL ), nRecs ) );
-   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "nErrors" ),
+   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "errors" ),
                            hb_itemPutNI(     hb_itemNew( NULL ), nErr ) );
-   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "aMsgs" ), pMsgs );
+   hb_hashAddNew( pResult, hb_itemPutCConst( pTmp, "msgs" ), pMsgs );
    hb_itemRelease( pMsgs );
    hb_itemRelease( pTmp );
    hb_itemReturnRelease( pResult );
@@ -2312,6 +2625,12 @@ HB_FUNC( CDXEX_DECRYPTTABLE )
  * Returns a one-line summary of the current work area's encryption state.
  * Useful for debugging and diagnostics.
  */
+/* CDXEX_Version() -> "1.0"  (DBFCDXEX library version, HB_CDXEX_VERSION). */
+HB_FUNC( CDXEX_VERSION )
+{
+   hb_retc_const( HB_CDXEX_VERSION );
+}
+
 HB_FUNC( CDXEX_INFO )
 {
    LPCDXEXAREA  pEx;
@@ -2325,8 +2644,8 @@ HB_FUNC( CDXEX_INFO )
       AREAP pArea = ( AREAP ) hb_rddGetCurrentWorkAreaPointer();
       {
          LPRDDNODE pNode = pArea ? hb_rddGetNode( pArea->rddID ) : NULL;
-         hb_snprintf( buf, sizeof( buf ), "RDD: %s | No DBFCDXEX area selected",
-                      pNode ? pNode->szName : "(none)" );
+         hb_snprintf( buf, sizeof( buf ), "RDD: %s | Version: %s | No DBFCDXEX area selected",
+                      pNode ? pNode->szName : "(none)", HB_CDXEX_VERSION );
       }
       hb_retc( buf );
       return;
@@ -2338,7 +2657,8 @@ HB_FUNC( CDXEX_INFO )
       bMarked = ( HB_CDXEX_HDR_HAS_MARK( hdr ) );
 
    hb_snprintf( buf, sizeof( buf ),
-                "DBFCDXEX | Engine: %-8s | KeyActive: %s | OnDisk: %s | Records: %lu | Mode: %s",
+                "DBFCDXEX | Version: %s | Engine: %-8s | KeyActive: %s | OnDisk: %s | Records: %lu | Mode: %s",
+                HB_CDXEX_VERSION,
                 pEx->pEngine ? pEx->pEngine->szName : "(none)",
                 pEx->fCryptoActive ? "YES" : "NO",
                 bMarked ? "ENCRYPTED" : "PLAIN",

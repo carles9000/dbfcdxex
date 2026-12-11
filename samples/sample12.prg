@@ -88,12 +88,22 @@ PROCEDURE Main()
 
    cleanup()
 
-   /* ---------- Test 1: PACK on encrypted table ------------------ */
+   /* ---------- Test 1: PACK on encrypted table succeeds (Sprint 2)
+      Previously refused with error 2010; now decrypts-all, compacts,
+      re-encrypts with a fresh salt.  Smoke-check: no error, record
+      count preserved (no deletions in buildEncryptedDB), table still
+      readable after close+reopen with the same password. --------- */
    buildEncryptedDB()
    DbfcdxexSetup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
-   check( "PACK on encrypted table raises", ;
-          raises( {|| __dbPack() } ) )
+   check( "PACK on encrypted table succeeds (Sprint 2)", ;
+          ! raises( {|| __dbPack() } ) .AND. RecCount() == 3 )
+   USE
+   DbfcdxexSetup( DB_PASS )
+   USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
+   dbGoTo( 2 )
+   check( "PACK leaves data readable (rec 2 NM='Dos')", ;
+          AllTrim( FIELDGET( 2 ) ) == "Dos" )
    USE
    cleanup()
 
