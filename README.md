@@ -83,6 +83,7 @@ All samples are in `samples/`. Each one is self-contained.
 | `sample15` | Multi-process concurrency battery: 6 scenarios of concurrent appends, RLOCK, password probe and CDX integrity |
 | `sample16` | Append-in-clear regression: `dbAppend()` writes encrypted even with hot lazy-decrypt cache (TBrowse context) |
 | `sample17` | RDD-level coverage: memo file I/O rejection, `Deleted()` after `dbGoTo`, `ZAP`/`PACK` preserve salt+marker |
+| `browse`   | Simple browse example on an encrypted table |
 | `rddtest`  | Full regression suite: 106 tests, 0 errors |
 
 ### 🔔 rddtest in detail
