@@ -919,9 +919,10 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
    if( pOpenInfo && pOpenInfo->abName )
    {
       HB_SIZE nLen  = strlen( pOpenInfo->abName );
-      char *  szLck = ( char * ) hb_xgrab( nLen + strlen( HB_CDXEX_PACK_LOCK_EXT ) + 1 );
+      HB_SIZE nExt  = strlen( HB_CDXEX_PACK_LOCK_EXT );
+      char *  szLck = ( char * ) hb_xgrab( nLen + nExt + 1 );
       memcpy( szLck, pOpenInfo->abName, nLen );
-      strcpy( szLck + nLen, HB_CDXEX_PACK_LOCK_EXT );
+      memcpy( szLck + nLen, HB_CDXEX_PACK_LOCK_EXT, nExt + 1 );
       if( hb_fileExists( szLck, NULL ) )
       {
          hb_xfree( szLck );
@@ -1122,9 +1123,12 @@ static char * hb_cdxexPackLockName( DBFAREAP pDbf )
       return NULL;
    szBase = pDbf->szDataFileName;
    nLen   = strlen( szBase );
-   szLock = ( char * ) hb_xgrab( nLen + strlen( HB_CDXEX_PACK_LOCK_EXT ) + 1 );
-   memcpy( szLock, szBase, nLen );
-   strcpy( szLock + nLen, HB_CDXEX_PACK_LOCK_EXT );
+   {
+      HB_SIZE nExt = strlen( HB_CDXEX_PACK_LOCK_EXT );
+      szLock = ( char * ) hb_xgrab( nLen + nExt + 1 );
+      memcpy( szLock, szBase, nLen );
+      memcpy( szLock + nLen, HB_CDXEX_PACK_LOCK_EXT, nExt + 1 );
+   }
    HB_SYMBOL_UNUSED( pFileName );
    return szLock;
 }
