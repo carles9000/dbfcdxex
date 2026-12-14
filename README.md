@@ -85,38 +85,6 @@ CDXEX_Version()                // DBFCDXEX library version string (e.g. "1.0")
   production `.cdx` is in clear (legacy index on an encrypted table) open
   fails with error 2018.
 
-### What DBFCDXEX 1.0 does *not* do
-- **Not multi-threaded.** `DbfcdxexSetup` stores the password in a process-wide
-  static buffer. One password at a time per process; no per-area / per-thread
-  keys yet.
-- **No authentication / integrity tag per page.** CTR mode protects
-  confidentiality, not integrity. A targeted flip of ciphertext bytes will
-  decrypt to flipped plaintext bytes without detection at the record level.
-- **Lightweight KDF.** Key derivation is a single HMAC-SHA256 pass over the
-  password and per-file salt. This is effectively zero defense against an
-  offline dictionary / brute-force attack on weak passwords. Format version
-  byte `0x01` in the DBF header pins this KDF; byte `0x02` is reserved for a
-  future PBKDF2/Argon2 migration.
-- **Codepage caveat (password).** The password is stored as raw bytes. Two
-  codepages that render the same visual password as different byte sequences
-  will derive different keys. Keep passwords ASCII for portability.
-- **Codepage caveat (table).** The DBF header has no portable codepage field,
-  so DBFCDXEX cannot auto-detect or store the application's codepage. Declare
-  it explicitly at open time (`USE t VIA "DBFCDXEX" CODEPAGE "ES850"`) and
-  stay consistent across writers and readers. `ES850` / `ESWIN` give the
-  expected Spanish ordering (`ñ` between `n` and `o`, accents sorted with
-  their base letter). `UTF8` works too but sorts initial accented letters
-  (`á`, `ñ`, …) after `z`, which is almost never what you want.
-- **Metadata in clear.** Encryption covers record data, memo blocks and CDX
-  pages. The DBF header itself is *not* encrypted: field structure (names,
-  types, widths), record count, last-update date, and the per-file salt
-  remain visible. Treat them as public.
-- **Password hygiene.** Use a long, random password (≥ 20 chars, mixed
-  classes). Because the KDF is a single HMAC pass, a weak password is a
-  weak key -- regardless of how long AES-256 looks on paper.
-- **Not ADS-compatible.** DBFCDXEX files share the marker bit with Advantage
-  Database Server tables but use a different on-disk layout. `CDXEX_IsOurSign`
-  distinguishes the two; see `sample09`.
 
 Treat DBFCDXEX as a lock, not a vault: strong enough to make casual data
 exfiltration useless, not strong enough to hand the file to a motivated
