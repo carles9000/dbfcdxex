@@ -52,6 +52,7 @@ STATIC FUNCTION raises( bBlock )
 RETURN lErr
 
 PROCEDURE Main()
+   LOCAL lFail := .F.
 
    ? "=== Sample 07: Wrong password -- ADS-like detection ==="
    ?
@@ -85,6 +86,7 @@ PROCEDURE Main()
    ELSE
       ? "WRONG password (" + DB_PASS_WRONG + "):"
       ? "  FAIL -- USE succeeded with wrong password!"
+      lFail := .T.
       IF Select( "wrong" ) > 0
          wrong->( dbCloseArea() )
       ENDIF
@@ -96,4 +98,5 @@ PROCEDURE Main()
 
    IF FILE( DB_FILE ) ; FERASE( DB_FILE ) ; ENDIF
 
+   ErrorLevel( iif( lFail, 1, 0 ) )
 RETURN

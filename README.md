@@ -6,10 +6,16 @@
 
 
 **DBFCDXEX** is a drop-in Harbour RDD (Replaceable Database Driver) that extends
-the standard **DBFCDX** driver with transparent, per-file AES-256 encryption.
-Any existing application that uses `USE ... VIA "DBFCDX"` can switch to
-`USE ... VIA "DBFCDXEX"` and get full encryption with zero changes to the
-data-access code.
+the standard **DBFCDX** driver with transparent, per-file AES-256 encryption of
+records, memo blocks and CDX index pages. Applications that use
+`USE ... VIA "DBFCDX"` can switch to `USE ... VIA "DBFCDXEX"` after calling
+`DbfcdxexSetup( cPassword )` once at startup — the data-access code itself is
+unchanged.
+
+See **Security model & limitations** below before shipping: the 1.0 release
+uses a lightweight KDF, is **not MT-safe**, and does not authenticate records
+(no HMAC per page). It protects data at rest against an attacker who only sees
+the files; it is not a replacement for transport encryption or an HSM.
 
 ---
 
@@ -17,7 +23,7 @@ data-access code.
 I designed and implemented this RDD as an AI-assisted systems programming experiment
 , using **[Claude Code](https://claude.ai/code)** Anthropic’s official command-line interface for Claude, as the primary development tool.
 
-The complete RDD (C source code, Harbour API, pluggable engine framework, examples, and a suite of 106 regression tests from Harbour itself) was developed in less than **24 hours** of hand-to-hand programming with Claude Code. The workflow was conversational, outlining the scenario and my roadmap: describe a requirement, review the generated C/PRG code, compile, run, observe the error, describe it again, and repeat. Claude Code handled the low-level internals of Harbour’s RDD (CDXAREA structures, page-level I/O points, header byte management), allowing me to focus on design decisions.
+The complete RDD (C source code, Harbour API, pluggable engine framework, examples, and a suite of 111 regression tests (106 from Harbour itself plus 5 crypto-specific checks)) was developed in less than **24 hours** of hand-to-hand programming with Claude Code. The workflow was conversational, outlining the scenario and my roadmap: describe a requirement, review the generated C/PRG code, compile, run, observe the error, describe it again, and repeat. Claude Code handled the low-level internals of Harbour’s RDD (CDXAREA structures, page-level I/O points, header byte management), allowing me to focus on design decisions.
 
 Experience shows that the code of complex and specialized systems - internal aspects of Harbour, integration with the Windows BCrypt API, encryption of CDX pages - is within reach of AI-assisted development when the user contributes their domain knowledge to guide the collaboration.
 
@@ -49,7 +55,8 @@ CDXEX_Version()                // DBFCDXEX library version string (e.g. "1.0")
 
 | Error code | Meaning |
 |---|---|
-| 2009 | Invalid password (deletion-flag probe failed at open) |
+| 2008 | Password argument invalid (empty, non-string, or >255 bytes) |
+| 2009 | Invalid password — canary stored in the DBF header did not decrypt to the expected value |
 | 2010 | PACK: requires EXCLUSIVE + read/write on encrypted table |
 | 2011 | COPY TO / APPEND FROM would leak plaintext |
 | 2012 | SORT TO would leak plaintext |
@@ -57,6 +64,63 @@ CDXEX_Version()                // DBFCDXEX library version string (e.g. "1.0")
 | 2014 | Memo file I/O (`FIELDGET_FILE` / `FIELDPUT_FILE`) not supported on encrypted table |
 | 2015 | Raw record access (`getRec`) not supported on encrypted table |
 | 2016 | Interrupted PACK detected (`.pack.lock` sidecar present) — restore backup |
+| 2017 | Table is marked encrypted but no password is active (call `DbfcdxexSetup` first) |
+| 2018 | Index file is not encrypted or is incompatible — delete the `.cdx` and REINDEX, or re-encrypt the table |
+
+---
+
+## 🔒 Security model & limitations
+
+### What DBFCDXEX 1.0 protects
+- **Confidentiality at rest.** Records, memo blocks and CDX pages are stored
+  encrypted with AES-256-CTR. An attacker who only sees the `.dbf` / `.fpt` /
+  `.cdx` files cannot recover field values, memo content or index keys.
+- **Per-file salt.** Each table gets a random 10-byte salt in its DBF header, so
+  the same password on two tables derives two different keys.
+- **Open-time password check.** A 4-byte canary stored in the DBF header
+  (encrypted with the derived key) is decrypted at open: wrong password →
+  error 2009 without ever reading record data.
+- **Marker + canary precheck before SUPER_OPEN.** If the table is marked
+  encrypted but no password is active, open fails with error 2017. If the
+  production `.cdx` is in clear (legacy index on an encrypted table) open
+  fails with error 2018.
+
+### What DBFCDXEX 1.0 does *not* do
+- **Not multi-threaded.** `DbfcdxexSetup` stores the password in a process-wide
+  static buffer. One password at a time per process; no per-area / per-thread
+  keys yet.
+- **No authentication / integrity tag per page.** CTR mode protects
+  confidentiality, not integrity. A targeted flip of ciphertext bytes will
+  decrypt to flipped plaintext bytes without detection at the record level.
+- **Lightweight KDF.** Key derivation is a single HMAC-SHA256 pass over the
+  password and per-file salt. This is effectively zero defense against an
+  offline dictionary / brute-force attack on weak passwords. Format version
+  byte `0x01` in the DBF header pins this KDF; byte `0x02` is reserved for a
+  future PBKDF2/Argon2 migration.
+- **Codepage caveat (password).** The password is stored as raw bytes. Two
+  codepages that render the same visual password as different byte sequences
+  will derive different keys. Keep passwords ASCII for portability.
+- **Codepage caveat (table).** The DBF header has no portable codepage field,
+  so DBFCDXEX cannot auto-detect or store the application's codepage. Declare
+  it explicitly at open time (`USE t VIA "DBFCDXEX" CODEPAGE "ES850"`) and
+  stay consistent across writers and readers. `ES850` / `ESWIN` give the
+  expected Spanish ordering (`ñ` between `n` and `o`, accents sorted with
+  their base letter). `UTF8` works too but sorts initial accented letters
+  (`á`, `ñ`, …) after `z`, which is almost never what you want.
+- **Metadata in clear.** Encryption covers record data, memo blocks and CDX
+  pages. The DBF header itself is *not* encrypted: field structure (names,
+  types, widths), record count, last-update date, and the per-file salt
+  remain visible. Treat them as public.
+- **Password hygiene.** Use a long, random password (≥ 20 chars, mixed
+  classes). Because the KDF is a single HMAC pass, a weak password is a
+  weak key -- regardless of how long AES-256 looks on paper.
+- **Not ADS-compatible.** DBFCDXEX files share the marker bit with Advantage
+  Database Server tables but use a different on-disk layout. `CDXEX_IsOurSign`
+  distinguishes the two; see `sample09`.
+
+Treat DBFCDXEX as a lock, not a vault: strong enough to make casual data
+exfiltration useless, not strong enough to hand the file to a motivated
+attacker with a password cracker.
 
 ---
 
@@ -84,13 +148,13 @@ All samples are in `samples/`. Each one is self-contained.
 | `sample16` | Append-in-clear regression: `dbAppend()` writes encrypted even with hot lazy-decrypt cache (TBrowse context) |
 | `sample17` | RDD-level coverage: memo file I/O rejection, `Deleted()` after `dbGoTo`, `ZAP`/`PACK` preserve salt+marker |
 | `browse`   | Simple browse example on an encrypted table |
-| `rddtest`  | Full regression suite: 106 tests, 0 errors |
+| `rddtest`  | Full regression suite: 111 tests (106 cdxcl52 + 5 crypto-regression checks), 0 errors |
 
 ### 🔔 rddtest in detail
 
-**rddtest** adapts Harbour's `cdxcl52.prg` test suite (by Przemysław Czerpak) to run against DBFCDXEX. Covers navigation, index operations, SEEK (exact/soft-seek/last duplicate), DELETE/RECALL, and a dedicated encryption-verification section that reopens the table as plain DBFCDX and confirms the raw bytes differ from the decrypted values.
+**rddtest** adapts Harbour's `cdxcl52.prg` test suite (by Przemysław Czerpak) to run against DBFCDXEX. Covers navigation, index operations, SEEK (exact/soft-seek/last duplicate), DELETE/RECALL, and a dedicated encryption-verification section that reopens the table as plain DBFCDX, confirms raw record bytes differ from the decrypted values, scans the `.cdx` for leaked tag names / key expressions, builds a side table with recognisable keys (`SecretName…`) and asserts they never appear in the raw `.cdx`, and checks that opening without password raises 2017 and that the wrong password raises 2009 both on populated and on empty tables.
 
-**Result: 106 tests, 0 errors.**
+**Result: 111 tests, 0 errors.**
 
 ---
 

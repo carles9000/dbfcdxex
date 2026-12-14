@@ -35,7 +35,7 @@ FUNCTION main()
 
    Browse( 10, 1, 24, 76 )         
    
-   enc->( dbCloseArea() )
+   enc->( dbCloseArea() )   
    
    CLS   
 

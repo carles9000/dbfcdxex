@@ -161,4 +161,5 @@ PROCEDURE Main()
            iif( lPassed, "0", "2" ) + " failed" + hb_eol() )
    OutStd( "End sample08..." + hb_eol() )
 
+   ErrorLevel( iif( lPassed, 0, 1 ) )
 RETURN

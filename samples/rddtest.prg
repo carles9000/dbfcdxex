@@ -55,6 +55,7 @@ procedure main()
    test_main()
    test_crypt()
    test_close()
+   ErrorLevel( iif( s_nErrors > 0, 1, 0 ) )
 return
 
 /* -----------------------------------------------------------------------
@@ -305,6 +306,8 @@ return nil
    ----------------------------------------------------------------------- */
 static function test_crypt()
 local cFstrEnc, cFstrRaw, hRaw, cHdr, nHdrSz, cRec
+local cCdx, hCdx, nCdxSz, oError, lCaught
+local cTbl, aTbl, i
 
 ? replicate( "-", 60 )
 ? "Encryption verification"
@@ -323,16 +326,17 @@ if hRaw >= 0
    ? "RAW disk rec1 hex: " + hb_strtohex( cRec )
 endif
 
-/* open with correct key */
+/* open with correct key via DBFCDXEX */
 xsetup()
 use ( _DBNAME ) via "DBFCDXEX" shared new alias ENCOK
 go 1
 cFstrEnc := ENCOK->FSTR
 
-/* open the same file WITHOUT key via plain DBFCDX */
-use ( _DBNAME ) via "DBFCDX" shared new alias ENCRAW
-go 1
-cFstrRaw := ENCRAW->FSTR
+/* Raw on-disk FSTR bytes come from the fopen() dump above (first 10 bytes
+ * of the record after the leading delete flag). DBFCDX plain is not
+ * registered by dbfcdxex (Fase 0: never fall back to plain), so we
+ * compare the decrypted value against the raw ciphertext directly. */
+cFstrRaw := substr( cRec, 2, 10 )
 
 dbcloseall()
 
@@ -347,5 +351,138 @@ else
    s_nErrors += 2
    s_nTested += 2
 endif
+
+/* ----- regression A: CDX pages must not contain plaintext tag names / key
+ * expressions.  A legacy plain .cdx embeds "TG_N", "TG_C", "FNUM", "FSTR"
+ * verbatim; an encrypted .cdx must not expose any of them. */
+s_nTested++
+hCdx := fopen( _DBNAME + ".cdx" )
+if hCdx >= 0
+   nCdxSz := fseek( hCdx, 0, 2 )
+   fseek( hCdx, 0, 0 )
+   cCdx := space( nCdxSz )
+   fread( hCdx, @cCdx, nCdxSz )
+   fclose( hCdx )
+   if "TG_N" $ cCdx .or. "TG_C" $ cCdx .or. ;
+      "FNUM" $ cCdx .or. "FSTR" $ cCdx
+      ? "ERR  CDX contains plaintext tag names / key expressions"
+      s_nErrors++
+   else
+      ? "OK   CDX pages carry no plaintext tag / key metadata"
+   endif
+else
+   ? "ERR  Cannot open " + _DBNAME + ".cdx for raw inspection"
+   s_nErrors++
+endif
+
+/* ----- regression B: opening a marked table without a password must fail
+ * with subcode 2017 (never silently read ciphertext as plaintext). */
+s_nTested++
+dbcloseall()
+DbfcdxexSetup()          /* clear pending password (empty string would raise 2008) */
+lCaught := .f.
+begin sequence with {|oErr| break( oErr ) }
+   use ( _DBNAME ) via "DBFCDXEX" shared new alias NOPW
+   dbcloseall()
+recover using oError
+   lCaught := ( oError:subCode == 2017 )
+end
+if lCaught
+   ? "OK   Open without password rejected with subcode 2017"
+else
+   ? "ERR  Open without password did not raise subcode 2017"
+   s_nErrors++
+endif
+
+/* ----- regression C: wrong password on a (possibly empty) marked table
+ * must fail via canary with subcode 2009. */
+s_nTested++
+DbfcdxexSetup( "wrong-password" )
+lCaught := .f.
+begin sequence with {|oErr| break( oErr ) }
+   use ( _DBNAME ) via "DBFCDXEX" shared new alias BADPW
+   dbcloseall()
+recover using oError
+   lCaught := ( oError:subCode == 2009 )
+end
+if lCaught
+   ? "OK   Wrong password rejected with subcode 2009 (canary)"
+else
+   ? "ERR  Wrong password did not raise subcode 2009"
+   s_nErrors++
+endif
+
+/* ----- regression D: build a side table with recognisable index keys
+ * ("SecretName0001"..) and verify none of them leaks into the raw .cdx.
+ * Catches the general C-1: a plaintext .cdx exposes every stored key,
+ * not just the tag name / expression already covered by regression A. */
+cTbl := "_xtst_sec"
+aTbl := { { "NAME", "C", 20, 0 } }
+aeval( directory( "./" + cTbl + ".??x" ), {|x| ferase( x[1] ) } )
+ferase( "./" + cTbl + ".dbf" )
+DbfcdxexSetup( s_cPass )
+dbcreate( cTbl, aTbl, "DBFCDXEX" )
+use ( cTbl ) via "DBFCDXEX" exclusive new alias SECTBL
+for i := 1 to 20
+   dbappend()
+   replace SECTBL->NAME with "SecretName" + strzero( i, 4 )
+next
+index on SECTBL->NAME tag TG_S to ( cTbl )
+dbcloseall()
+
+s_nTested++
+hCdx := fopen( cTbl + ".cdx" )
+if hCdx >= 0
+   nCdxSz := fseek( hCdx, 0, 2 )
+   fseek( hCdx, 0, 0 )
+   cCdx := space( nCdxSz )
+   fread( hCdx, @cCdx, nCdxSz )
+   fclose( hCdx )
+   if "SecretName" $ cCdx .or. "Secret" $ cCdx
+      ? "ERR  CDX leaks recognisable index keys (SecretName)"
+      s_nErrors++
+   else
+      ? "OK   Recognisable index keys never appear in raw .cdx"
+   endif
+else
+   ? "ERR  Cannot open " + cTbl + ".cdx for raw inspection"
+   s_nErrors++
+endif
+
+/* ----- regression E: wrong password on an EMPTY table must still raise
+ * 2009.  Before the canary (pre-Fase 0) the detection depended on the
+ * deletion-flag probe which was impossible on empty tables -- we must
+ * assert the new canary path works for zero-record files. */
+cTbl := "_xtst_empty"
+aeval( directory( "./" + cTbl + ".??x" ), {|x| ferase( x[1] ) } )
+ferase( "./" + cTbl + ".dbf" )
+DbfcdxexSetup( s_cPass )
+dbcreate( cTbl, { { "F1", "C", 10, 0 } }, "DBFCDXEX" )
+dbcloseall()
+
+s_nTested++
+DbfcdxexSetup( "wrong-password" )
+lCaught := .f.
+begin sequence with {|oErr| break( oErr ) }
+   use ( cTbl ) via "DBFCDXEX" shared new alias BADPWE
+   dbcloseall()
+recover using oError
+   lCaught := ( oError:subCode == 2009 )
+end
+if lCaught
+   ? "OK   Wrong password on empty table rejected with subcode 2009"
+else
+   ? "ERR  Wrong password on empty table did not raise 2009"
+   s_nErrors++
+endif
+
+/* cleanup side tables from regressions D and E */
+aeval( directory( "./_xtst_sec.??x" ),   {|x| ferase( x[1] ) } )
+ferase( "./_xtst_sec.dbf" )
+aeval( directory( "./_xtst_empty.??x" ), {|x| ferase( x[1] ) } )
+ferase( "./_xtst_empty.dbf" )
+
+/* restore the good password so test_close cleanup paths still work */
+DbfcdxexSetup( s_cPass )
 
 return nil

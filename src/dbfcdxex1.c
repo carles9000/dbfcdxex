@@ -15,10 +15,10 @@
  *     rejected with EG_UNSUPPORTED (Fase 4 defensive)
  *   - CDX index pages are encrypted via CDXEX_PAGE_ENCRYPT/DECRYPT macros
  *   - Key derivation: HMAC-SHA256(password, 10B random salt) via BCrypt
- *   - On-disk marker: salt at header bytes 0x0C..0x15, encrypted flag =
- *     bit 0x02 at byte 0x16 (reserved zone the parent dbf1.c never regenerates;
- *     old tables with marker at byte 0x1C are still accepted at open time and
- *     migrated in-place on the first header write).
+ *   - On-disk header (v1.1):
+ *       salt (10 B) at 0x0C..0x15, encryption flag bit 0x02 at byte 0x16,
+ *       format version at 0x17, encrypted canary (4 B) at 0x18..0x1B.
+ *       Canary enables exact password verification (Fase 0 fix for A-5).
  *
  * Usage (Harbour):
  *   DbfcdxexSetup( 'mypassword' )
@@ -126,35 +126,42 @@ typedef struct _CDXEXAREA
    HB_ULONG                  ulDecRec;        /* recno when fRecClear set       */
 } CDXEXAREA, * LPCDXEXAREA;
 
-/* ADS-like on-disk header layout
- *   bytes 0x0C..0x15  (10 B)  : random salt (BCryptGenRandom)
+/* ADS-like on-disk header layout (v1.0, Fase 0)
+ *   bytes 0x0C..0x15  (10 B)  : random salt (CSPRNG)
  *   byte  0x16       bit 0x02 : encryption marker (reserved byte that the
- *                               parent hb_dbfWriteDBHeader never regenerates;
- *                               survives every header rewrite via the cached
- *                               dbfHeader image).
+ *                               parent hb_dbfWriteDBHeader never regenerates)
+ *   byte  0x17                : format version (0x01)
+ *   bytes 0x18..0x1B  (4 B)   : canary -- s_cdxexCanaryPlain encrypted with
+ *                               the derived key under HB_CDXEX_CANARY_BASE
+ *                               nonce.  Password check is EXACT regardless
+ *                               of record count (empty tables included):
+ *                               mismatch -> error 2009 "Invalid password".
  *
- * Historical note: until 2026-12-09 the marker lived at byte 0x1C alongside
- * bHasTags.  That byte is rewritten on every dbCommit, opening a window where
- * a concurrent opener could latch fOnDiskEncrypted=FALSE while another worker
- * was mid-flush -- and then write its whole session in plain.  Moving the
- * marker to the 0x16 reserved zone closes that window structurally.  Tables
- * created before the move are still accepted at open (both bits are checked)
- * and transparently migrated on the first header write.
+ * bVersion stays 0x03 (plain DBF) so parent dbf1.c does not auto-trigger SIX.
  *
- * bVersion stays 0x03 (plain DBF) so parent dbf1.c does not auto-trigger SIX. */
+ * Format version byte (0x17) semantics:
+ *   0x01 (this release, DBFCDXEX 1.0)
+ *     - KDF: one-pass HMAC-SHA256(password, salt) -> 32-byte AES-256 key.
+ *       Weak against brute force; relies on password entropy (see README).
+ *     - Cipher: AES-256-CTR on records, memo blocks and CDX pages.
+ *     - Nonce: deterministic from (SaltNonce, DBF/FPT/CDX base, offset);
+ *       no per-write nonce, no integrity MAC.
+ *   0x02 reserved for 1.1 (costly KDF + migration path on open).
+ *   Readers reject any other value via canary mismatch at open (no v!=0x01
+ *   reader exists today).                                                   */
 #define HB_CDXEX_VERSION        "1.0"
 
 #define HB_CDXEX_HDR_SALT_OFS   0x0C
 #define HB_CDXEX_HDR_SALT_LEN   10
 #define HB_CDXEX_HDR_MARK_OFS   0x16
-#define HB_CDXEX_HDR_MARK_OFS_LEGACY 0x1C  /* pre-2026-12-09 location */
 #define HB_CDXEX_HDR_MARK_BIT   0x02
+#define HB_CDXEX_HDR_FMT_OFS    0x17
+#define HB_CDXEX_HDR_FMT_VER    0x01
+#define HB_CDXEX_HDR_CANARY_OFS 0x18
+#define HB_CDXEX_HDR_CANARY_LEN 4
 
-/* True if a 32-byte header image shows our marker in either the new slot
- * (0x16) or the legacy slot (0x1C).  Used by every raw-header reader.   */
 #define HB_CDXEX_HDR_HAS_MARK( hdr ) \
-   ( ( ( ( hdr )[ HB_CDXEX_HDR_MARK_OFS        ] & HB_CDXEX_HDR_MARK_BIT ) != 0 ) || \
-     ( ( ( hdr )[ HB_CDXEX_HDR_MARK_OFS_LEGACY ] & HB_CDXEX_HDR_MARK_BIT ) != 0 ) )
+   ( ( ( hdr )[ HB_CDXEX_HDR_MARK_OFS ] & HB_CDXEX_HDR_MARK_BIT ) != 0 )
 
 /* Thin wrappers: mix the per-file salt_u64 into every nonce so same password
  * on two different files yields independent keystreams (ADS-like).         */
@@ -514,10 +521,21 @@ static void hb_cdxexApplyDecrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
      CDX pages : ulPage           (small, < file_size/page_size)
      DBF recs  : 0x0001_0000_0000 + ulRecNo
      FPT memos : 0x0002_0000_0000 + (ulRecNo << 16) + uiField
+     Canary    : 0x0003_0000_0000 (one, header-only)
    ==================================================================== */
 
-#define HB_CDXEX_DBF_BASE   ( ( HB_FOFFSET ) HB_LL( 0x100000000 ) )
-#define HB_CDXEX_MEMO_BASE  ( ( HB_FOFFSET ) HB_LL( 0x200000000 ) )
+#define HB_CDXEX_DBF_BASE     ( ( HB_FOFFSET ) HB_LL( 0x100000000 ) )
+#define HB_CDXEX_MEMO_BASE    ( ( HB_FOFFSET ) HB_LL( 0x200000000 ) )
+#define HB_CDXEX_CANARY_BASE  ( ( HB_FOFFSET ) HB_LL( 0x300000000 ) )
+
+/* Plaintext canary bytes.  Stored encrypted at header offset 0x18 (4 B).
+ * Open-time probe: decrypt the on-disk canary with the derived key; if it
+ * matches these bytes, the password is correct.  Random-match probability
+ * is 1/2^32 (~2.3e-10), effectively zero in practice, regardless of
+ * record count -- fixes A-5 (probabilistic probe) and works for empty
+ * tables too.                                                            */
+static const HB_BYTE s_cdxexCanaryPlain[ HB_CDXEX_HDR_CANARY_LEN ] =
+   { 0xC9, 0xDA, 0xEE, 0x01 };
 
 /* Forward: super table filled by hb_rddInheritEx at RDD registration time. */
 static RDDFUNCS   cdxexSuper;
@@ -904,14 +922,22 @@ static void hb_cdxexActivateCrypto( LPCDXEXAREA pEx )
    s_szPendingPass[ 0 ] = '\0';  /* one-shot consumed */
 }
 
-/* open: delegate to SUPER then, if a password was pending and the file is
- * marked encrypted (bit 0x02 at byte 0x16, or 0x1C for legacy tables), read
- * the salt and derive the key.                                              */
+/* open: delegate to SUPER then, if the file is marked encrypted, read salt
+ * + canary and verify the password EXACTLY via s_cdxexCanaryPlain.
+ *
+ * Fase 0 fixes:
+ *   C-2  table marked encrypted but no password active => error 2017
+ *        (never read/write as plain, byte-exact file preserved).
+ *   A-5  probe replaced by canary decrypt == s_cdxexCanaryPlain.  Works
+ *        on empty tables and has ~1/2^32 random-match probability.
+ *   B-5  format version byte (0x17) carried in the header. */
 static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
 {
    LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
    HB_ERRCODE  errCode;
    HB_BYTE     hdr[ 32 ];
+   HB_BOOL     fHdrRead = HB_FALSE;
+   HB_BOOL     fMarked  = HB_FALSE;
 
    /* Detect an interrupted PACK: the .pack.lock sidecar is only present
     * if a previous DBFCDXEX_PACK crashed before completing re-encryption.
@@ -936,106 +962,174 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
    }
 
    hb_cdxexActivateCrypto( pEx );
-   errCode = SUPER_OPEN( pArea, pOpenInfo );
-   if( errCode == HB_SUCCESS && pEx->pEngine && pEx->szPendPass[ 0 ] )
+
+   /* Pre-probe DBF header BEFORE SUPER_OPEN.  SUPER_OPEN auto-opens the
+    * production .cdx and reads its pages; our CDX decrypt hook only fires
+    * when fCryptoActive && fOnDiskEncrypted are set, so for an encrypted
+    * table those flags MUST be active before SUPER_OPEN runs.  Without
+    * this pre-probe, the first auto-open of an existing encrypted CDX
+    * reads ciphertext as plaintext and page-0 parsing loops forever.
+    *
+    * Resolve the default .dbf extension the same way dbf1.c does so the
+    * probe hits the real file when abName was passed without extension.  */
+   if( pOpenInfo && pOpenInfo->abName )
    {
-      DBFAREAP pDbf = &pEx->cdxarea.dbfarea;
-      if( pDbf->pDataFile &&
-          hb_fileReadAt( pDbf->pDataFile, hdr, 32, 0 ) == 32 )
+      char       szProbe[ HB_PATH_MAX ];
+      PHB_FNAME  pFN;
+      PHB_FILE   pProbe;
+
+      hb_strncpy( szProbe, pOpenInfo->abName, sizeof( szProbe ) - 1 );
+      pFN = hb_fsFNameSplit( szProbe );
+      if( ! pFN->szExtension )
       {
-         HB_BOOL fNew = ( hdr[ HB_CDXEX_HDR_MARK_OFS ]
-                          & HB_CDXEX_HDR_MARK_BIT ) != 0;
-         HB_BOOL fOld = ( hdr[ HB_CDXEX_HDR_MARK_OFS_LEGACY ]
-                          & HB_CDXEX_HDR_MARK_BIT ) != 0;
-         pEx->fOnDiskEncrypted = fNew || fOld;
-         if( pEx->fOnDiskEncrypted )
-         {
-            memcpy( pEx->aSalt, hdr + HB_CDXEX_HDR_SALT_OFS,
-                    HB_CDXEX_HDR_SALT_LEN );
-            /* Legacy table: poke the new marker into the parent's cached
-             * header so the next SUPER_WRITEDBHEADER migrates the on-disk
-             * byte to 0x16 without any extra re-stamp.  The byte at 0x1C
-             * is still fHasTags, so the parent will keep refreshing it;
-             * leaving the stale 0x02 bit there is harmless once readers
-             * accept either slot.                                        */
-            if( ! fNew )
-               ( ( HB_BYTE * ) &pDbf->dbfHeader )[ HB_CDXEX_HDR_MARK_OFS ]
-                  |= HB_CDXEX_HDR_MARK_BIT;
-         }
+         pFN->szExtension = ".dbf";
+         hb_fsFNameMerge( szProbe, pFN );
       }
+      hb_xfree( pFN );
+
+      pProbe = hb_fileExtOpen( szProbe, NULL,
+                               FO_READ | FO_DENYNONE | FXO_SHARELOCK,
+                               NULL, NULL );
+      if( pProbe )
+      {
+         if( hb_fileReadAt( pProbe, hdr, 32, 0 ) == 32 )
+         {
+            fHdrRead = HB_TRUE;
+            fMarked  = HB_CDXEX_HDR_HAS_MARK( hdr );
+         }
+         hb_fileClose( pProbe );
+      }
+   }
+
+   if( fHdrRead && fMarked )
+   {
+      /* C-2: table marked encrypted but no password => refuse. Reading or
+       * writing on an unlocked encrypted table would corrupt it silently. */
+      if( ! ( pEx->pEngine && pEx->szPendPass[ 0 ] ) )
+      {
+         hb_errRT_BASE( EG_OPEN, 2017,
+            "Password required: table is encrypted but no DBFCDXEX "
+            "password is active (call DbfcdxexSetup or USE ... PASSWORD)",
+            "DBFCDXEX_OPEN", 0 );
+         return HB_FAILURE;
+      }
+
+      /* Arm crypto state BEFORE SUPER_OPEN so page-0 of any auto-opened
+       * production CDX is decrypted by our hook on first read.           */
+      memcpy( pEx->aSalt, hdr + HB_CDXEX_HDR_SALT_OFS,
+              HB_CDXEX_HDR_SALT_LEN );
+      pEx->fOnDiskEncrypted = HB_TRUE;
       if( ! hb_cdxexDeriveKey( pEx ) )
       {
+         pEx->fOnDiskEncrypted = HB_FALSE;
          hb_errRT_BASE( EG_OPEN, 2005,
             "Key derivation failed (crypto primitive unavailable)",
             "DBFCDXEX_OPEN", 0 );
          return HB_FAILURE;
       }
 
-      /* Password sanity check (ADS-like "invalid password" detection).
-       * Every DBF record starts with a deletion flag: 0x20 (' ', live) or
-       * 0x2A ('*', deleted).  Decrypt byte 0 of the first few records;
-       * accept the key if AT LEAST ONE decrypts to a valid flag.
-       *
-       * Why "any" rather than "all": shared-mode appends in the DBF parent
-       * can leave byte 0 of fresh records as a plain 0x20 on disk (the
-       * blank-record write bypasses our encrypt hook in some paths).  With
-       * the correct key, those byte 0s decrypt to garbage even though the
-       * rest of the record is fine.  Requiring every byte 0 to look valid
-       * would reject the correct key on such tables.
-       *
-       * False-negative rate (accept wrong key), N records checked:
-       *   N=1 : 2/256       ~ 0.78 %
-       *   N=5 : 1-(254/256)^5 of rejecting wrong key = 96.1 %   (3.9 % FN)
-       * Record 1 is almost always correctly encrypted, so in practice the
-       * check hits on record 1 for correct keys and only falls back when
-       * the table was created by a path that leaves rec 1 untouched.
-       *
-       * Tamper-DoS trade-off (ref: audit v4b, test t24): because the probe
-       * only inspects byte 0 of the first 5 records, anyone with write
-       * access to the file can flip those 5 bytes and lock out the legit
-       * owner even with the correct password -- we will reject the open
-       * with 2009 "Invalid password" in that case.  Consequence: a 2009
-       * on open no longer means strictly "wrong password", it may also
-       * mean "the deletion-flag bytes of the first 5 records have been
-       * tampered with".  This is the accepted cost of an ADS-like
-       * heuristic probe (no MAC).  Callers that need to distinguish the
-       * two cases can use CDXEX_Check(cFile, 1, NIL) first: if level-1
-       * structural check passes but USE fails with 2009, the file has
-       * probably been tampered with rather than the password being wrong.
-       */
-      if( pEx->fOnDiskEncrypted && pDbf->ulRecCount > 0 )
+      /* Verify canary BEFORE SUPER_OPEN.  A wrong password derives a wrong
+       * key; if we let SUPER_OPEN run it would auto-open the production
+       * .cdx and the decrypt hook would feed garbage to the CDX page-0
+       * parser, which loops forever on invalid tree data.  The canary is
+       * stored in the DBF header (already in hdr[]) so we don't need any
+       * file I/O beyond the pre-probe we just did.                       */
       {
-         HB_ULONG   nCheck = pDbf->ulRecCount < 5 ? pDbf->ulRecCount : 5;
-         HB_ULONG   iRec;
-         HB_BOOL    fAnyValid = HB_FALSE;
+         HB_BYTE canary[ HB_CDXEX_HDR_CANARY_LEN ];
 
-         for( iRec = 1; iRec <= nCheck && ! fAnyValid; iRec++ )
+         memcpy( canary, hdr + HB_CDXEX_HDR_CANARY_OFS,
+                 HB_CDXEX_HDR_CANARY_LEN );
+         HB_CDXEX_DECRYPT( pEx, canary, HB_CDXEX_HDR_CANARY_LEN,
+                           HB_CDXEX_CANARY_BASE );
+
+         if( memcmp( canary, s_cdxexCanaryPlain,
+                     HB_CDXEX_HDR_CANARY_LEN ) != 0 )
          {
-            HB_BYTE    bFlag;
-            HB_FOFFSET nOfs = ( HB_FOFFSET ) pDbf->uiHeaderLen +
-                              ( HB_FOFFSET ) ( iRec - 1 ) *
-                              ( HB_FOFFSET ) pDbf->uiRecordLen;
-
-            if( hb_fileReadAt( pDbf->pDataFile, &bFlag, 1, nOfs ) != 1 )
-               break;
-
-            HB_CDXEX_DECRYPT( pEx, &bFlag, 1,
-                              HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) iRec );
-
-            if( bFlag == ' ' || bFlag == '*' )
-               fAnyValid = HB_TRUE;
-         }
-
-         if( ! fAnyValid )
-         {
-            SELF_CLOSE( pArea );
+            pEx->fOnDiskEncrypted = HB_FALSE;
+            pEx->fCryptoActive    = HB_FALSE;
+            pEx->szPendPass[ 0 ]  = '\0';
             hb_errRT_BASE( EG_OPEN, 2009,
                "Invalid password", "DBFCDXEX_OPEN", 0 );
             return HB_FAILURE;
          }
       }
+
+      /* T4: Detect legacy plain .cdx when table is marked encrypted.
+       * If the production .cdx exists but its page 0 is NOT encrypted,
+       * SUPER_OPEN would feed plaintext through our decrypt hook, producing
+       * garbage and triggering EDBF_CORRUPT with EF_CANDEFAULT -- which
+       * calls the terminal error handler and hangs non-interactive processes.
+       *
+       * Detection: a plain CDX page 0 has fixed-value fields at known offsets
+       * (headerLen = 0x0400, pageLen = 0x0200).  Reading raw bytes directly
+       * from disk and comparing them to those constants reveals whether the
+       * file is in clear; ciphertext at those offsets is effectively random. */
+      if( pOpenInfo && pOpenInfo->abName )
+      {
+         char       szCdx[ HB_PATH_MAX ];
+         PHB_FNAME  pCdxFN;
+         PHB_FILE   pCdx;
+
+         hb_strncpy( szCdx, pOpenInfo->abName, sizeof( szCdx ) - 1 );
+         pCdxFN = hb_fsFNameSplit( szCdx );
+         pCdxFN->szExtension = ".cdx";
+         hb_fsFNameMerge( szCdx, pCdxFN );
+         hb_xfree( pCdxFN );
+
+         pCdx = hb_fileExtOpen( szCdx, NULL,
+                                FO_READ | FO_DENYNONE | FXO_SHARELOCK,
+                                NULL, NULL );
+         if( pCdx )
+         {
+            HB_BYTE cdxHdr[ 20 ];
+            HB_BOOL fLegacy = HB_FALSE;
+
+            if( hb_fileReadAt( pCdx, cdxHdr, sizeof( cdxHdr ), 0 ) ==
+                sizeof( cdxHdr ) )
+            {
+               HB_USHORT headerLen = HB_GET_LE_UINT16( cdxHdr + 16 );
+               HB_USHORT pageLen   = HB_GET_LE_UINT16( cdxHdr + 18 );
+
+               if( headerLen == 0x0400 &&
+                   ( pageLen == 0x0200 || pageLen == 0x0400 ||
+                     pageLen == 0x0800 || pageLen == 0x1000 ||
+                     pageLen == 0x2000 ) )
+                  fLegacy = HB_TRUE;
+            }
+            hb_fileClose( pCdx );
+
+            if( fLegacy )
+            {
+               pEx->fOnDiskEncrypted = HB_FALSE;
+               pEx->fCryptoActive    = HB_FALSE;
+               hb_errRT_BASE( EG_OPEN, 2018,
+                  "Index file is not encrypted or is incompatible -- "
+                  "delete the .cdx and REINDEX, or re-encrypt the table",
+                  "DBFCDXEX_OPEN", 0 );
+               return HB_FAILURE;
+            }
+         }
+      }
    }
-   return errCode;
+
+   errCode = SUPER_OPEN( pArea, pOpenInfo );
+   if( errCode != HB_SUCCESS )
+      return errCode;
+
+   /* Plain table opened via DBFCDXEX with an active password: derive a
+    * provisional key over the zero salt so fCryptoActive becomes TRUE.
+    * fOnDiskEncrypted stays FALSE (not marked), so getRec/putRec/CDX
+    * hooks never touch the data.  CDXEX_EncryptTable can later promote
+    * the table in place; it regenerates salt + re-derives the real key
+    * before writing any ciphertext, so the provisional key is harmless.  */
+   if( ! ( fHdrRead && fMarked ) &&
+       pEx->pEngine && pEx->szPendPass[ 0 ] )
+   {
+      memset( pEx->aSalt, 0, HB_CDXEX_HDR_SALT_LEN );
+      if( ! hb_cdxexDeriveKey( pEx ) )
+         pEx->fCryptoActive = HB_FALSE;  /* best-effort; EncryptTable will error later */
+   }
+   return HB_SUCCESS;
 }
 
 /* create: activate crypto, generate random salt, derive key, then delegate.
@@ -1596,7 +1690,66 @@ static const RDDFUNCS cdxexTable =
 
 /* ======================================================================
    PART 8 - RDD registration
+
+   Two RDDs are registered:
+
+     DBFCDXEXBASE  (private, intermediate)
+         Exposes the cdxTable compiled INSIDE this translation unit with
+         HB_CDXEX defined, so the CDX page encrypt/decrypt hooks
+         (CDXEX_PAGE_ENCRYPT / _DECRYPT macros in dbfcdx1.c) fire for
+         every orderCreate/orderListRebuild/page read/page write.
+
+         Do NOT USE ... VIA 'DBFCDXEXBASE' from application code: the
+         hooks cast pArea to LPCDXEXAREA and require the extended
+         CDXEXAREA layout only present in DBFCDXEX work areas.
+
+     DBFCDXEX      (public)
+         Inherits from DBFCDXEXBASE, so inherited order-management
+         methods (orderCreate, etc.) that have no override in cdxexTable
+         route through the hook-enabled base instead of the plain DBFCDX.
+
+   Before Fase 0 the public RDD inherited directly from "DBFCDX": the
+   HB_CDXEX hooks compiled into dbfcdx1.c were dead code because the
+   inherited orderCreate/page-read/page-write functions came from the
+   plain DBFCDX object file.  CDX pages shipped in clear.  Routing
+   through DBFCDXEXBASE makes the hooks live again.
    ====================================================================== */
+
+/* DBFCDXEXBASE: expose cdxTable (with hooks) to the RDD registry.
+ *
+ * The super buffer MUST be cdxSuper (the static in dbfcdx1.c included
+ * above), not a fresh one: every SUPER_* macro inside cdxTable's function
+ * bodies expands to (*SUPERTABLE).xxx where SUPERTABLE == &cdxSuper.  If
+ * we fill a different buffer, those SUPER_* calls jump through a zeroed
+ * table and crash with ACCESS_VIOLATION on first use (first observed:
+ * dbCreate -> CDX orderListClear at DBFCDXEX_CREATE).                     */
+HB_FUNC_STATIC( DBFCDXEXBASE_GETFUNCTABLE )
+{
+   RDDFUNCS *  pTable        = ( RDDFUNCS * ) hb_parptr( 2 );
+   HB_USHORT * puiCount      = ( HB_USHORT * ) hb_parptr( 1 );
+   HB_USHORT * puiSuperRddId = ( HB_USHORT * ) hb_parptr( 5 );
+
+   if( pTable )
+   {
+      HB_ERRCODE errCode;
+
+      if( puiCount )
+         *puiCount = RDDFUNCSCOUNT;
+
+      /* Same inheritance chain the stock DBFCDX uses: DBFFPT -> DBFDBT -> DBF. */
+      errCode = hb_rddInheritEx( pTable, &cdxTable, &cdxSuper,
+                                 "DBFFPT", puiSuperRddId );
+      if( errCode != HB_SUCCESS )
+         errCode = hb_rddInheritEx( pTable, &cdxTable, &cdxSuper,
+                                    "DBFDBT", puiSuperRddId );
+      if( errCode != HB_SUCCESS )
+         errCode = hb_rddInheritEx( pTable, &cdxTable, &cdxSuper,
+                                    "DBF", puiSuperRddId );
+      hb_retni( errCode );
+   }
+   else
+      hb_retni( HB_FAILURE );
+}
 
 HB_FUNC_STATIC( DBFCDXEX_GETFUNCTABLE )
 {
@@ -1612,10 +1765,10 @@ HB_FUNC_STATIC( DBFCDXEX_GETFUNCTABLE )
       if( puiCount )
          *puiCount = RDDFUNCSCOUNT;
 
-      /* Inherit from DBFCDX: our overrides in cdxexTable win; everything
-       * else (GoBottom, Seek, OrderCreate, etc.) is taken from DBFCDX.   */
+      /* Inherit from DBFCDXEXBASE (same cdxTable but with CDX page hooks
+       * active) so NULL slots in cdxexTable route through the hooks.      */
       errCode = hb_rddInheritEx( pTable, &cdxexTable, &cdxexSuper,
-                                 "DBFCDX", puiSuperRddId );
+                                 "DBFCDXEXBASE", puiSuperRddId );
       if( errCode == HB_SUCCESS )
          s_cdxexRddId = uiRddId;
 
@@ -1629,11 +1782,12 @@ static void hb_cdxexRddInit( void * cargo )
 {
    HB_SYMBOL_UNUSED( cargo );
 
-   /* Ensure the dependency chain is registered before DBFCDXEX           */
+   /* Dependency chain: DBF -> DBFFPT -> DBFCDXEXBASE -> DBFCDXEX.
+    * DBFCDX (plain) is NOT registered: we never fall back to it. */
    if( hb_rddRegister( "DBF",      RDT_FULL ) <= 1 )
    {
       hb_rddRegister( "DBFFPT",   RDT_FULL );
-      if( hb_rddRegister( "DBFCDX",  RDT_FULL ) <= 1 )
+      if( hb_rddRegister( "DBFCDXEXBASE", RDT_FULL ) <= 1 )
       {
          if( hb_rddRegister( "DBFCDXEX", RDT_FULL ) <= 1 )
             return;
@@ -1644,12 +1798,17 @@ static void hb_cdxexRddInit( void * cargo )
 
 /* Public entry point - REQUEST DBFCDXEX in .prg pulls this symbol in     */
 HB_FUNC( DBFCDXEX ) {}
+HB_FUNC( DBFCDXEXBASE ) {}
 
 HB_INIT_SYMBOLS_BEGIN( _hb_dbfcdxex_InitSymbols_ )
-{ "DBFCDXEX",              { HB_FS_PUBLIC | HB_FS_LOCAL },
-                           { HB_FUNCNAME( DBFCDXEX )              }, NULL },
-{ "DBFCDXEX_GETFUNCTABLE", { HB_FS_PUBLIC | HB_FS_LOCAL },
-                           { HB_FUNCNAME( DBFCDXEX_GETFUNCTABLE ) }, NULL }
+{ "DBFCDXEXBASE",              { HB_FS_PUBLIC | HB_FS_LOCAL },
+                               { HB_FUNCNAME( DBFCDXEXBASE )              }, NULL },
+{ "DBFCDXEXBASE_GETFUNCTABLE", { HB_FS_PUBLIC | HB_FS_LOCAL },
+                               { HB_FUNCNAME( DBFCDXEXBASE_GETFUNCTABLE ) }, NULL },
+{ "DBFCDXEX",                  { HB_FS_PUBLIC | HB_FS_LOCAL },
+                               { HB_FUNCNAME( DBFCDXEX )                  }, NULL },
+{ "DBFCDXEX_GETFUNCTABLE",     { HB_FS_PUBLIC | HB_FS_LOCAL },
+                               { HB_FUNCNAME( DBFCDXEX_GETFUNCTABLE )     }, NULL }
 HB_INIT_SYMBOLS_END( _hb_dbfcdxex_InitSymbols_ )
 
 HB_CALL_ON_STARTUP_BEGIN( _hb_dbfcdxex_rdd_init_ )
@@ -1700,6 +1859,17 @@ HB_FUNC( DBFCDXEXSETUP )
          return;
       }
 
+      /* Reject >255 chars rather than truncating silently: two passwords
+       * that differ past the 255th byte would otherwise unlock the same
+       * table.  Keep previous state untouched on reject.                 */
+      if( strlen( szPass ) > sizeof( s_szGeneralPass ) - 1 )
+      {
+         hb_errRT_BASE( EG_ARG, 2008,
+            "Password exceeds maximum length (255 bytes)",
+            "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+         return;
+      }
+
       hb_strncpy( s_szGeneralPass, szPass,
                   sizeof( s_szGeneralPass ) - 1 );
    }
@@ -1722,6 +1892,14 @@ HB_FUNC( DBFCDXEXSETPENDINGPASS )
    {
       hb_errRT_BASE( EG_ARG, 2008,
          "Password is required and must be non-empty",
+         "DbfcdxexSetPendingPass", HB_ERR_ARGS_BASEPARAMS );
+      return;
+   }
+
+   if( strlen( szPass ) > sizeof( s_szPendingPass ) - 1 )
+   {
+      hb_errRT_BASE( EG_ARG, 2008,
+         "Password exceeds maximum length (255 bytes)",
          "DbfcdxexSetPendingPass", HB_ERR_ARGS_BASEPARAMS );
       return;
    }
@@ -1757,20 +1935,22 @@ static HB_BOOL hb_cdxexCurArea( LPCDXEXAREA * ppEx )
    return HB_FALSE;
 }
 
-/* Helper: stamp (or clear) the on-disk ADS-like markers.
- *   bSet == HB_TRUE  : writes salt into bytes 0x0C..0x15 and ORs bit 0x02 on
- *                       byte 0x16 (reserved; never touched by parent writer).
- *   bSet == HB_FALSE : zeroes the salt bytes and clears bit 0x02 at both the
- *                       new (0x16) and legacy (0x1C) marker slots so that a
- *                       table being switched to plaintext leaves no trace of
- *                       the old marker.
- * Also pokes the parent's cached dbfHeader image at the same offset so every
- * subsequent SUPER_WRITEDBHEADER carries our marker without any window where
- * the on-disk byte goes back to 0 between the parent write and our restamp. */
+/* Helper: stamp (or clear) the on-disk encryption header fields.
+ *   bSet == HB_TRUE  : writes salt (10 B at 0x0C), ORs bit 0x02 at 0x16,
+ *                       writes format version at 0x17, and the encrypted
+ *                       canary (4 B at 0x18).  Key must already be derived.
+ *   bSet == HB_FALSE : zeroes salt, clears marker bit, zeroes version and
+ *                       canary slots so a decrypted table shows no trace.
+ * Also pokes the parent's cached dbfHeader image at the same offsets so
+ * every subsequent SUPER_WRITEDBHEADER carries the marker without any
+ * window where the on-disk byte goes back to 0 between the parent write
+ * and our restamp. */
 static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet )
 {
    DBFAREAP pDbf = &pEx->cdxarea.dbfarea;
    HB_BYTE  salt[ HB_CDXEX_HDR_SALT_LEN ];
+   HB_BYTE  canary[ HB_CDXEX_HDR_CANARY_LEN ];
+   HB_BYTE  bVer;
    HB_BYTE  b;
    HB_BYTE *pCached;
 
@@ -1800,33 +1980,41 @@ static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet )
                        ( HB_FOFFSET ) HB_CDXEX_HDR_MARK_OFS ) != 1 )
       return HB_FALSE;
 
+   /* Format version byte (0x17) */
+   bVer = bSet ? ( HB_BYTE ) HB_CDXEX_HDR_FMT_VER : ( HB_BYTE ) 0x00;
+   if( hb_fileWriteAt( pDbf->pDataFile, &bVer, 1,
+                       ( HB_FOFFSET ) HB_CDXEX_HDR_FMT_OFS ) != 1 )
+      return HB_FALSE;
+
+   /* Canary (0x18..0x1B): encrypted copy of s_cdxexCanaryPlain under the
+    * current key with HB_CDXEX_CANARY_BASE nonce.  Requires fCryptoActive. */
+   if( bSet )
+   {
+      if( ! pEx->fCryptoActive || ! pEx->pEngine )
+         return HB_FALSE;
+      memcpy( canary, s_cdxexCanaryPlain, HB_CDXEX_HDR_CANARY_LEN );
+      HB_CDXEX_ENCRYPT( pEx, canary, HB_CDXEX_HDR_CANARY_LEN,
+                        HB_CDXEX_CANARY_BASE );
+   }
+   else
+      memset( canary, 0, HB_CDXEX_HDR_CANARY_LEN );
+
+   if( hb_fileWriteAt( pDbf->pDataFile, canary, HB_CDXEX_HDR_CANARY_LEN,
+                       ( HB_FOFFSET ) HB_CDXEX_HDR_CANARY_OFS )
+       != HB_CDXEX_HDR_CANARY_LEN )
+      return HB_FALSE;
+
    /* Mirror into the cached header image so SUPER_WRITEDBHEADER rewrites
-    * do not drop our marker (and, in fact, carry it even before our hook
-    * fires).  Accessing the struct as a raw byte buffer is safe: it's
-    * exactly 32 bytes laid out to match the on-disk header. */
+    * do not drop our fields.  Accessing the struct as a raw byte buffer is
+    * safe: it's exactly 32 bytes laid out to match the on-disk header. */
    pCached = ( HB_BYTE * ) &pDbf->dbfHeader;
-   memcpy( pCached + HB_CDXEX_HDR_SALT_OFS, salt, HB_CDXEX_HDR_SALT_LEN );
+   memcpy( pCached + HB_CDXEX_HDR_SALT_OFS,   salt,   HB_CDXEX_HDR_SALT_LEN   );
+   memcpy( pCached + HB_CDXEX_HDR_CANARY_OFS, canary, HB_CDXEX_HDR_CANARY_LEN );
+   pCached[ HB_CDXEX_HDR_FMT_OFS ] = bVer;
    if( bSet )
       pCached[ HB_CDXEX_HDR_MARK_OFS ] |= HB_CDXEX_HDR_MARK_BIT;
    else
-   {
-      pCached[ HB_CDXEX_HDR_MARK_OFS ]        &= ~ HB_CDXEX_HDR_MARK_BIT;
-      pCached[ HB_CDXEX_HDR_MARK_OFS_LEGACY ] &= ~ HB_CDXEX_HDR_MARK_BIT;
-   }
-
-   /* When clearing, also wipe the legacy marker slot on disk so a formerly
-    * encrypted table that we just decrypted does not look encrypted to tools
-    * that still peek at 0x1C. */
-   if( ! bSet )
-   {
-      if( hb_fileReadAt( pDbf->pDataFile, &b, 1,
-                         ( HB_FOFFSET ) HB_CDXEX_HDR_MARK_OFS_LEGACY ) == 1 )
-      {
-         b &= ~ HB_CDXEX_HDR_MARK_BIT;
-         hb_fileWriteAt( pDbf->pDataFile, &b, 1,
-                         ( HB_FOFFSET ) HB_CDXEX_HDR_MARK_OFS_LEGACY );
-      }
-   }
+      pCached[ HB_CDXEX_HDR_MARK_OFS ] &= ~ HB_CDXEX_HDR_MARK_BIT;
 
    return HB_TRUE;
 }
@@ -1869,7 +2057,7 @@ static void hb_cdxexDropIndexes( AREAP pArea )
  *
  * If cFile is given, opens the file directly and reads the header — no open
  * work area required.  Without cFile, reads from the current work area.
- * Accepts the marker at byte 0x16 (current format) or byte 0x1C (legacy).
+ * Checks the marker bit (0x02) at header offset 0x16.
  */
 HB_FUNC( CDXEX_ISTABLEENCRYPTED )
 {
@@ -1906,7 +2094,7 @@ HB_FUNC( CDXEX_ISTABLEENCRYPTED )
  * CDXEX_IsOurSign( [cFile] ) → .T. / .F.
  *
  * Returns .T. only when the table looks encrypted by DBFCDXEX specifically:
- *   - bit 0x02 is set at byte 0x16 (current) or 0x1C (legacy), AND
+ *   - bit 0x02 is set at byte 0x16 (encryption marker), AND
  *   - bytes 0x0C..0x15 (10 reserved DBF-spec bytes) are not all zero —
  *     that zone holds our random salt; ADS and other engines leave it 0.
  *

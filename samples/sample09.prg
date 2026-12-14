@@ -62,15 +62,16 @@ PROCEDURE Main()
    ok( "ours : IsTableEncrypted = .T.",   CDXEX_IsTableEncrypted( F_OURS ) )
    ok( "ours : IsOurSign       = .T.",   CDXEX_IsOurSign( F_OURS ) )
 
-   /* 3) ADS-like fake: plain table + manually flip bit 0x02 at byte 28,
-    *    but leave the salt zone (0x0C..0x15) at zero. */
+   /* 3) ADS-like fake: plain table + manually flip bit 0x02 at byte 0x16
+    *    (our marker offset in the DBF header), but leave the salt zone
+    *    (0x0C..0x15) at zero so IsOurSign() still rejects it. */
    hb_FCopy( F_PLAIN, F_ADSLIKE )
    hFH := FOPEN( F_ADSLIKE, FO_READWRITE )
-   FSEEK( hFH, 28 )
+   FSEEK( hFH, 0x16 )
    cBuf := SPACE( 1 )
    FREAD( hFH, @cBuf, 1 )
    cBuf := Chr( hb_BitOr( Asc( cBuf ), 0x02 ) )
-   FSEEK( hFH, 28 )
+   FSEEK( hFH, 0x16 )
    FWRITE( hFH, cBuf, 1 )
    FCLOSE( hFH )
    ok( "adsl : IsTableEncrypted = .T.",   CDXEX_IsTableEncrypted( F_ADSLIKE ) )
@@ -83,4 +84,6 @@ PROCEDURE Main()
            hb_NToS( s_nP ) + " passed | " + ;
            hb_NToS( s_nF ) + " failed" + hb_eol() )
    OutStd( "End test..." + hb_eol() )
+
+   ErrorLevel( iif( s_nF > 0, 1, 0 ) )
 RETURN

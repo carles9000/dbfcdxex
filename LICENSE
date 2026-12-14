@@ -1,21 +1,44 @@
-MIT License
+DBFCDXEX RDD LICENSE
+====================
 
-Copyright (c) 2026 Charly Aubia
+Copyright 2026 Carles Aubia <carles9000@gmail.com>
+Copyright 2026 Claude Code (AI assistant, Anthropic)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+DBFCDXEX extends and links against the Harbour Project's DBFCDX RDD
+(it directly includes `src/rdd/dbfcdx/dbfcdx1.c` with `HB_CDXEX`
+defined). As a derivative of Harbour, it is distributed under the
+same terms as the Harbour library.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2, or (at your option)
+any later version.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program; if not, visit https://www.gnu.org/licenses/.
+
+
+HARBOUR LIBRARY EXCEPTION
+-------------------------
+
+As a special exception, the Harbour Project gives permission for
+additional uses of the text contained in its release of Harbour.
+
+The exception is that, if you link the Harbour libraries with other
+files to produce an executable, this does not by itself cause the
+resulting executable to be covered by the GNU General Public License.
+Your use of that executable is in no way restricted on account of
+linking the Harbour library code into it.
+
+This exception applies to DBFCDXEX in the same way it applies to the
+Harbour libraries: linking DBFCDXEX into an executable does not by
+itself place that executable under the GPL.
+
+For the full Harbour license text, see the file `LICENSE.txt` that ships
+with any Harbour distribution, or the Harbour upstream repository at
+https://github.com/harbour/core.

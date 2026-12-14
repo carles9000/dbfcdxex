@@ -141,4 +141,6 @@ PROCEDURE Main()
            hb_NToS( s_nP ) + " passed | " + ;
            hb_NToS( s_nF ) + " failed" + hb_eol() )
    OutStd( "End test..." + hb_eol() )
+
+   ErrorLevel( iif( s_nF > 0, 1, 0 ) )
 RETURN
