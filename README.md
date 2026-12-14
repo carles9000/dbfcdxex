@@ -3,8 +3,6 @@
   RDD DbfCdxEx
 </h1>
 
-
-
 **DBFCDXEX** is a drop-in Harbour RDD (Replaceable Database Driver) that extends
 the standard **DBFCDX** driver with transparent, per-file AES-256 encryption of
 records, memo blocks and CDX index pages. Applications that use
