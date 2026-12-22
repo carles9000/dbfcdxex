@@ -1,5 +1,10 @@
 # DBFCDXEX Samples
 
+Developer-facing samples that teach how to use the RDD.
+Internal benchmarks, acceptance tests and probes (`test_audit`,
+`rddtest`, `sample19`, `sample21`, `sample22`, `sample22b/c/d`) live
+under `tests/` and are not part of this list.
+
 All samples share the same base structure and password for samples 01-08.
 Each sample is self-contained and creates the data it needs.
 
@@ -237,13 +242,22 @@ open).
 
 ---
 
-## rddtest - Full RDD test suite (106 tests)
+## sample20 - WITH AUDIT real-world (three sinks)
 
-**Build & run:** `go_msvc64 rddtest`
+**Build & run:** `go_msvc64 sample20`
 
-Complete regression suite against DBFCDXEX, based on Harbour core
-`cdxcl52.prg` by Przemyslaw Czerpak. Covers navigation, index ops,
-SEEK, delete/recall, and encryption verification.
+Showcase of the one-line `USE ... PASSWORD "..." WITH AUDIT bBlock`
+syntax (handled by `dbUseAreaEx`). A small `employees` table is run
+through the same business operations in three successive scenes,
+each wired to a different audit sink:
 
-Expected: `106 tests, 0 errors`.
+| Scene | Sink | Trigger | Where events land |
+|---|---|---|---|
+| 1 | DBF | `SALARY` only | encrypted `audit.dbf` (separate password) |
+| 2 | FILE | none (all fields) | plaintext TSV `audit.log` |
+| 3 | USER | all except `GETVALUE` | codeblock that prints an ALERT when `SALARY >= 100000` |
+
+Illustrates the three-dimensional model (sink / table registration /
+session user) and makes the sink the only part of the code that
+changes between scenes. Leaves `sample20_data/` for inspection.
 

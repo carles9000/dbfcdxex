@@ -75,6 +75,7 @@
                            hbapirdd.h -> dbinfo.ch (DB_CRYPT_SIX)          */
 #include "hbapifs.h"    /* HB_FOFFSET, hb_fileReadAt/WriteAt/Flush, hb_fileDelete */
 #include "hbapierr.h"   /* hb_errRT_BASE                                    */
+#include "cdxex_audit.h"/* Sprint 2: RDD-level audit hooks                  */
 
 /* Minimal FPT definitions — mirror of hbrddfpt.h.  We do NOT include that
  * header because it redefines SUPERTABLE to (&fptSuper), which would break
@@ -121,44 +122,67 @@ typedef struct _CDXEXAREA
    char                      szPendPass[ 256 ];/* password retained until derive*/
    HB_BOOL                   fCryptoActive;   /* key loaded and ready           */
    HB_BOOL                   fOnDiskEncrypted;/* byte-0x16 bit 0x02 set on disk */
+   HB_BYTE                   bFmtVer;         /* 0x01 (HMAC) or 0x02 (PBKDF2)   */
+   HB_U16                    u16IterKib;      /* fmt 0x02: iter / 1024          */
    HB_BOOL                   fRecClear;       /* pRecord is decrypted in mem    */
    HB_BYTE *                 pDecBuf;         /* buffer ptr when fRecClear set  */
    HB_ULONG                  ulDecRec;        /* recno when fRecClear set       */
+   /* Sprint 2 audit state (cdxex_audit.c).  Resolved at Open/Create,
+    * cleared at Close.  See doc/auditoria/plan_auditoria.md.            */
+   HB_BOOL                   fAudited;        /* any trigger matches           */
+   HB_BOOL                   fAuditRead;      /* at least one lRead trigger    */
+   HB_BOOL                   fAuditInFlight;  /* anti-recursion guard          */
+   HB_BOOL                   fAuditSinkError; /* sticky sink failure           */
 } CDXEXAREA, * LPCDXEXAREA;
 
-/* ADS-like on-disk header layout (v1.0, Fase 0)
- *   bytes 0x0C..0x15  (10 B)  : random salt (CSPRNG)
- *   byte  0x16       bit 0x02 : encryption marker (reserved byte that the
- *                               parent hb_dbfWriteDBHeader never regenerates)
- *   byte  0x17                : format version (0x01)
- *   bytes 0x18..0x1B  (4 B)   : canary -- s_cdxexCanaryPlain encrypted with
- *                               the derived key under HB_CDXEX_CANARY_BASE
- *                               nonce.  Password check is EXACT regardless
- *                               of record count (empty tables included):
- *                               mismatch -> error 2009 "Invalid password".
+/* ADS-like on-disk header layout
+ *   bytes 0x0C..0x15 (10 B) : random salt (fmt 0x01) OR
+ *   bytes 0x0C..0x13  (8 B) : random salt + bytes 0x14..0x15 (2 B) iteration
+ *                             counter in KiB units (fmt 0x02)
+ *   byte  0x16     bit 0x02 : encryption marker (reserved byte that the
+ *                             parent hb_dbfWriteDBHeader never regenerates)
+ *   byte  0x17              : format version (0x01 or 0x02)
+ *   bytes 0x18..0x1B (4 B)  : canary -- s_cdxexCanaryPlain encrypted with
+ *                             the derived key under HB_CDXEX_CANARY_BASE
+ *                             nonce.  Password check is EXACT regardless
+ *                             of record count (empty tables included):
+ *                             mismatch -> error 2009 "Invalid password".
  *
  * bVersion stays 0x03 (plain DBF) so parent dbf1.c does not auto-trigger SIX.
  *
  * Format version byte (0x17) semantics:
- *   0x01 (this release, DBFCDXEX 1.0)
+ *   0x01 (DBFCDXEX 1.0, default)
  *     - KDF: one-pass HMAC-SHA256(password, salt) -> 32-byte AES-256 key.
- *       Weak against brute force; relies on password entropy (see README).
- *     - Cipher: AES-256-CTR on records, memo blocks and CDX pages.
- *     - Nonce: deterministic from (SaltNonce, DBF/FPT/CDX base, offset);
- *       no per-write nonce, no integrity MAC.
- *   0x02 reserved for 1.1 (costly KDF + migration path on open).
- *   Readers reject any other value via canary mismatch at open (no v!=0x01
- *   reader exists today).                                                   */
-#define HB_CDXEX_VERSION        "1.0"
+ *       Fast, weak against offline brute force; relies on password entropy.
+ *     - Salt: 10 bytes at 0x0C..0x15.
+ *   0x02 (DBFCDXEX 2.1, opt-in via DbfcdxexSetup hOpts)
+ *     - KDF: PBKDF2-HMAC-SHA256 with configurable iteration count.
+ *     - Salt: 8 bytes at 0x0C..0x13 (64 bits of entropy, NIST-OK).
+ *     - Iter: uint16 LE at 0x14..0x15, in units of 1024 (range
+ *       ~1k..67M).  Rejected if 0.
+ *
+ *   Cipher is AES-256-CTR for both versions; only the KDF differs.
+ *   Readers dispatch on the version byte.  Any other value is rejected at
+ *   open via canary mismatch.                                              */
+#define HB_CDXEX_VERSION        "2.0"
 
-#define HB_CDXEX_HDR_SALT_OFS   0x0C
-#define HB_CDXEX_HDR_SALT_LEN   10
-#define HB_CDXEX_HDR_MARK_OFS   0x16
-#define HB_CDXEX_HDR_MARK_BIT   0x02
-#define HB_CDXEX_HDR_FMT_OFS    0x17
-#define HB_CDXEX_HDR_FMT_VER    0x01
-#define HB_CDXEX_HDR_CANARY_OFS 0x18
-#define HB_CDXEX_HDR_CANARY_LEN 4
+#define HB_CDXEX_HDR_SALT_OFS       0x0C
+#define HB_CDXEX_HDR_SALT_LEN       10        /* fmt 0x01 salt span       */
+#define HB_CDXEX_HDR_SALT_LEN_V2    8         /* fmt 0x02 salt span       */
+#define HB_CDXEX_HDR_ITER_OFS       0x14      /* fmt 0x02 iter u16 LE     */
+#define HB_CDXEX_HDR_MARK_OFS       0x16
+#define HB_CDXEX_HDR_MARK_BIT       0x02
+#define HB_CDXEX_HDR_FMT_OFS        0x17
+#define HB_CDXEX_HDR_FMT_VER        0x01      /* legacy default           */
+#define HB_CDXEX_HDR_FMT_VER_V2     0x02      /* PBKDF2 variant           */
+#define HB_CDXEX_HDR_CANARY_OFS     0x18
+#define HB_CDXEX_HDR_CANARY_LEN     4
+
+/* PBKDF2 tuning constants (fmt 0x02) */
+#define HB_CDXEX_PBKDF2_UNIT        1024      /* iter counter unit        */
+#define HB_CDXEX_PBKDF2_ITER_DEF    100000    /* default when opt-in      */
+#define HB_CDXEX_PBKDF2_ITER_MIN    1024      /* lower clamp              */
+#define HB_CDXEX_PBKDF2_ITER_MAX    ( 65535U * HB_CDXEX_PBKDF2_UNIT )
 
 #define HB_CDXEX_HDR_HAS_MARK( hdr ) \
    ( ( ( hdr )[ HB_CDXEX_HDR_MARK_OFS ] & HB_CDXEX_HDR_MARK_BIT ) != 0 )
@@ -322,6 +346,26 @@ static HB_BOOL s_aesDerive( const char * szPassword,
    return HB_TRUE;
 }
 
+/* PBKDF2-HMAC-SHA256(password, salt, iter) -> 32-byte AES key (fmt 0x02).
+ * Opt-in via DbfcdxexSetup hOpts.  iter is the raw PBKDF2 iteration count
+ * (not the KiB-encoded form).                                              */
+static HB_BOOL s_aesDerivePBKDF2( const char * szPassword,
+                                  const HB_BYTE * aSalt, HB_SIZE nSaltLen,
+                                  HB_U32 u32Iter, HB_BYTE * aKey )
+{
+   hb_bcryptEnsureAlg();
+
+   if( ! s_hBcShaHmac )
+      return HB_FALSE;
+
+   return BCryptDeriveKeyPBKDF2( s_hBcShaHmac,
+                                 ( PUCHAR ) szPassword,
+                                 ( ULONG ) strlen( szPassword ),
+                                 ( PUCHAR ) aSalt, ( ULONG ) nSaltLen,
+                                 ( ULONGLONG ) u32Iter,
+                                 ( PUCHAR ) aKey, 32, 0 ) == 0;
+}
+
 #else  /* Linux: OpenSSL libcrypto (requires libssl-dev / -lcrypto) */
 
 #include <openssl/evp.h>
@@ -381,6 +425,17 @@ static HB_BOOL s_aesDerive( const char * szPassword,
                aSalt, nSaltLen, aKey, &nOut ) )
       return HB_FALSE;
    return nOut == 32;
+}
+
+/* PBKDF2-HMAC-SHA256(password, salt, iter) -> 32-byte AES key (fmt 0x02). */
+static HB_BOOL s_aesDerivePBKDF2( const char * szPassword,
+                                  const HB_BYTE * aSalt, HB_SIZE nSaltLen,
+                                  HB_U32 u32Iter, HB_BYTE * aKey )
+{
+   return PKCS5_PBKDF2_HMAC( szPassword, ( int ) strlen( szPassword ),
+                             aSalt, ( int ) nSaltLen,
+                             ( int ) u32Iter, EVP_sha256(),
+                             32, aKey ) == 1;
 }
 
 #endif
@@ -617,8 +672,16 @@ static void hb_cdxexEnsureDecrypted( LPCDXEXAREA pEx )
    "aes256" since v1.0 (dummy/rot13 removed).
    ====================================================================== */
 
-static char s_szGeneralPass[ 256 ] = "";
-static char s_szPendingPass[ 256 ] = "";
+static char   s_szGeneralPass[ 256 ] = "";
+static char   s_szPendingPass[ 256 ] = "";
+
+/* Global KDF opt-in state (fmt 0x02).  Default is fmt 0x01 (HMAC one-shot).
+ * Set via DbfcdxexSetup( cPass, { "kdf" => "PBKDF2", "iterations" => N } ).
+ * Inherited by both General and Pending password paths at activation time.
+ * Resetting the general password (DbfcdxexSetup() with no args) also
+ * reverts to fmt 0x01.                                                     */
+static HB_BYTE s_bGeneralFmt       = HB_CDXEX_HDR_FMT_VER;
+static HB_U16  s_u16GeneralIterKib = 0;
 
 /* ======================================================================
    PART 6 - DBFCDXEX RDD overrides
@@ -627,6 +690,115 @@ static char s_szPendingPass[ 256 ] = "";
 /* Redefine SUPERTABLE so SUPER_xxx macros in our functions use cdxexSuper */
 #undef  SUPERTABLE
 #define SUPERTABLE  ( &cdxexSuper )
+
+/* --- Sprint 2 audit helpers ------------------------------------------
+ * Centralize the call into cdxex_audit_emit_c and enforce:
+ *   - early-out when the work area has no matching trigger
+ *   - anti-recursion (audit blocks reading from the same table would
+ *     otherwise loop; the DBF/FILE sinks in Sprint 3 will also benefit)
+ *   - sticky sink error (after one failed emit, every subsequent write
+ *     refuses with HB_FAILURE so the caller sees the problem)
+ * The event carries the real path (pDbf->szDataFileName) plus recno.   */
+static HB_BOOL hb_cdxexAuditBlockedByError( LPCDXEXAREA pEx )
+{
+   return pEx->fAudited && pEx->fAuditSinkError;
+}
+
+static HB_ERRCODE hb_cdxexAuditEmit( LPCDXEXAREA pEx, CDXEX_CMD cmd,
+                                     const char * szField,
+                                     PHB_ITEM pOld, PHB_ITEM pNew,
+                                     PHB_ITEM pExtras )
+{
+   DBFAREAP     pDbf;
+   PHB_ITEM     pExt;
+   HB_ERRCODE   rc;
+   const char * szPath;
+
+   if( ! pEx->fAudited || pEx->fAuditInFlight || pEx->fAuditSinkError )
+      return HB_SUCCESS;
+
+   pDbf   = &pEx->cdxarea.dbfarea;
+   szPath = pDbf->szDataFileName ? pDbf->szDataFileName : "";
+   pExt   = pExtras ? pExtras : hb_hashNew( NULL );
+
+   {
+      PHB_ITEM pRec = hb_itemPutNL( NULL, pDbf->ulRecNo );
+      PHB_ITEM pKey = hb_itemPutC( NULL, "recno" );
+      hb_hashAdd( pExt, pKey, pRec );
+      hb_itemRelease( pKey );
+      hb_itemRelease( pRec );
+   }
+
+   /* Sprint 8 Fase A.3: carry alias + work-area number so triggers and
+    * sinks can key off something user-friendly.                         */
+   if( pEx->cdxarea.dbfarea.area.atomAlias )
+   {
+      const char * szAlias = hb_dynsymName( ( PHB_DYNS ) pEx->cdxarea.dbfarea.area.atomAlias );
+      if( szAlias && *szAlias )
+      {
+         PHB_ITEM pVal = hb_itemPutC( NULL, szAlias );
+         PHB_ITEM pKey = hb_itemPutC( NULL, "alias" );
+         hb_hashAdd( pExt, pKey, pVal );
+         hb_itemRelease( pKey );
+         hb_itemRelease( pVal );
+      }
+   }
+   {
+      PHB_ITEM pArea = hb_itemPutNI( NULL, ( int ) pEx->cdxarea.dbfarea.area.uiArea );
+      PHB_ITEM pKey  = hb_itemPutC( NULL, "area" );
+      hb_hashAdd( pExt, pKey, pArea );
+      hb_itemRelease( pKey );
+      hb_itemRelease( pArea );
+   }
+
+   pEx->fAuditInFlight = HB_TRUE;
+   rc = cdxex_audit_emit_c( szPath, cmd, szField, pOld, pNew, pExt );
+   pEx->fAuditInFlight = HB_FALSE;
+
+   if( ! pExtras )
+      hb_itemRelease( pExt );
+
+   if( rc != HB_SUCCESS )
+      pEx->fAuditSinkError = HB_TRUE;
+   return rc;
+}
+
+/* Variant used by OPEN_DENIED (no szDataFileName / no work area yet).  */
+static HB_ERRCODE hb_cdxexAuditEmitPath( const char * szPath, CDXEX_CMD cmd,
+                                         PHB_ITEM pExtras )
+{
+   HB_BOOL fAud = HB_FALSE;
+
+   cdxex_audit_resolve_for( szPath, &fAud, NULL );
+   if( ! fAud )
+      return HB_SUCCESS;
+   return cdxex_audit_emit_c( szPath, cmd, NULL, NULL, NULL, pExtras );
+}
+
+/* Emit OPEN_DENIED carrying the originating error code as 'cargo'.
+ * Sprint 8 Fase A.3: 'cargo' is the generic per-event payload slot
+ * recognised by the DBF/FILE sinks; 'err_code' used to live outside
+ * that contract so nothing persisted it.                                 */
+static void hb_cdxexAuditOpenDenied( LPDBOPENINFO pOpenInfo, int iErr )
+{
+   const char * szPath;
+   PHB_ITEM     pExtras;
+   PHB_ITEM     pK, pV;
+
+   if( ! pOpenInfo || ! pOpenInfo->abName )
+      return;
+   szPath = pOpenInfo->abName;
+
+   pExtras = hb_hashNew( NULL );
+   pK = hb_itemPutC( NULL, "cargo" );
+   pV = hb_itemPutNI( NULL, iErr );
+   hb_hashAdd( pExtras, pK, pV );
+   hb_itemRelease( pK );
+   hb_itemRelease( pV );
+
+   hb_cdxexAuditEmitPath( szPath, CDXEX_CMD_OPEN_DENIED, pExtras );
+   hb_itemRelease( pExtras );
+}
 
 /* append: SUPER creates a blank record (spaces) and may flush it to disk
  * in shared mode BEFORE our hook runs.  Two state-machine problems:
@@ -652,6 +824,15 @@ static HB_ERRCODE hb_cdxexAppend( AREAP pArea, HB_BOOL bUnLockAll )
    LPCDXEXAREA pEx     = ( LPCDXEXAREA ) pArea;
    DBFAREAP    pDbf    = &pEx->cdxarea.dbfarea;
    HB_ERRCODE  errCode;
+
+   if( hb_cdxexAuditBlockedByError( pEx ) )
+   {
+      hb_errRT_BASE( EG_WRITE, 2030,
+         "DBFCDXEX audit sink has previously failed on this work area; "
+         "write refused until the table is closed and reopened",
+         "DBFCDXEX_APPEND", 0 );
+      return HB_FAILURE;
+   }
 
    if( pEx->fCryptoActive && pEx->fOnDiskEncrypted )
    {
@@ -687,6 +868,13 @@ static HB_ERRCODE hb_cdxexAppend( AREAP pArea, HB_BOOL bUnLockAll )
       }
    }
 
+   if( errCode == HB_SUCCESS && pEx->fAudited )
+   {
+      if( hb_cdxexAuditEmit( pEx, CDXEX_CMD_APPEND, NULL, NULL, NULL, NULL ) !=
+          HB_SUCCESS )
+         errCode = HB_FAILURE;
+   }
+
    return errCode;
 }
 
@@ -701,31 +889,76 @@ static HB_ERRCODE hb_cdxexGetValue( AREAP pArea, HB_USHORT uiIndex,
    DBFAREAP    pDbf = &pEx->cdxarea.dbfarea;
    HB_ERRCODE  errCode;
    HB_BOOL     bMemo;
+   HB_BOOL     fEnc;
 
-   if( ! pEx->fCryptoActive || ! pEx->fOnDiskEncrypted || pArea->fEof || pDbf->ulRecNo == 0 )
-      return SUPER_GETVALUE( pArea, uiIndex, pItem );
+   fEnc = pEx->fCryptoActive && pEx->fOnDiskEncrypted && ! pArea->fEof &&
+          pDbf->ulRecNo != 0;
 
-   bMemo = ( uiIndex >= 1 && uiIndex <= pArea->uiFieldCount &&
-             ( pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_MEMO ||
-               pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_ANY ) );
-
-   hb_cdxexEnsureDecrypted( pEx );
-   errCode = SUPER_GETVALUE( pArea, uiIndex, pItem );
-
-   if( errCode == HB_SUCCESS && bMemo && HB_IS_STRING( pItem ) )
+   if( ! fEnc )
+      errCode = SUPER_GETVALUE( pArea, uiIndex, pItem );
+   else
    {
-      HB_SIZE    nLen   = hb_itemGetCLen( pItem );
-      HB_BYTE *  pBuf   = ( HB_BYTE * ) hb_xgrab( nLen + 1 );
-      HB_FOFFSET nNonce = HB_CDXEX_MEMO_BASE +
-                          ( HB_FOFFSET ) ( ( HB_ULONGLONG ) pDbf->ulRecNo << 16 ) +
-                          ( HB_FOFFSET ) uiIndex;
+      bMemo = ( uiIndex >= 1 && uiIndex <= pArea->uiFieldCount &&
+                ( pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_MEMO ||
+                  pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_ANY ) );
 
-      memcpy( pBuf, hb_itemGetCPtr( pItem ), nLen );
-      pBuf[ nLen ] = 0;
-      HB_CDXEX_DECRYPT( pEx, pBuf, nLen, nNonce );
-      hb_itemPutCL( pItem, ( const char * ) pBuf, nLen );
-      hb_xfree( pBuf );
+      hb_cdxexEnsureDecrypted( pEx );
+      errCode = SUPER_GETVALUE( pArea, uiIndex, pItem );
+
+      if( errCode == HB_SUCCESS && bMemo && HB_IS_STRING( pItem ) )
+      {
+         HB_SIZE    nLen   = hb_itemGetCLen( pItem );
+         HB_BYTE *  pBuf   = ( HB_BYTE * ) hb_xgrab( nLen + 1 );
+         HB_FOFFSET nNonce = HB_CDXEX_MEMO_BASE +
+                             ( HB_FOFFSET ) ( ( HB_ULONGLONG ) pDbf->ulRecNo << 16 ) +
+                             ( HB_FOFFSET ) uiIndex;
+
+         memcpy( pBuf, hb_itemGetCPtr( pItem ), nLen );
+         pBuf[ nLen ] = 0;
+         HB_CDXEX_DECRYPT( pEx, pBuf, nLen, nNonce );
+         hb_itemPutCL( pItem, ( const char * ) pBuf, nLen );
+         hb_xfree( pBuf );
+      }
    }
+
+   /* Sprint 2: GETVALUE audit only when at least one trigger has
+    * lRead==.T. (fast-path early-out otherwise).
+    * Sprint 8 Fase C.2: strict policy -- if the audit emit fails we
+    * do NOT deliver the field value to the caller.  The buffer is
+    * cleared and the error is propagated so the caller sees that the
+    * read was refused.                                                 */
+   if( errCode == HB_SUCCESS && pEx->fAudited && pEx->fAuditRead &&
+       ! pEx->fAuditInFlight )
+   {
+      char       szField[ 32 ];
+      HB_ERRCODE rcEmit;
+      PHB_ITEM   pExtras = NULL;
+      HB_BOOL    fIsMemo;
+      szField[ 0 ] = '\0';
+      SUPER_FIELDNAME( pArea, uiIndex, szField );
+      fIsMemo = ( uiIndex >= 1 && uiIndex <= pArea->uiFieldCount &&
+                  ( pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_MEMO ||
+                    pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_ANY ) );
+      if( fIsMemo )
+      {
+         PHB_ITEM pKey = hb_itemPutC( NULL, "is_memo" );
+         PHB_ITEM pVal = hb_itemPutL( NULL, HB_TRUE );
+         pExtras = hb_hashNew( NULL );
+         hb_hashAdd( pExtras, pKey, pVal );
+         hb_itemRelease( pKey );
+         hb_itemRelease( pVal );
+      }
+      rcEmit = hb_cdxexAuditEmit( pEx, CDXEX_CMD_GETVALUE, szField,
+                                  NULL, pItem, pExtras );
+      if( pExtras )
+         hb_itemRelease( pExtras );
+      if( rcEmit != HB_SUCCESS )
+      {
+         hb_itemClear( pItem );
+         errCode = HB_FAILURE;
+      }
+   }
+
    return errCode;
 }
 
@@ -738,10 +971,39 @@ static HB_ERRCODE hb_cdxexPutValue( AREAP pArea, HB_USHORT uiIndex,
    DBFAREAP    pDbf = &pEx->cdxarea.dbfarea;
    HB_ERRCODE  errCode;
    PHB_ITEM    pEncItem = NULL;
+   PHB_ITEM    pOldItem = NULL;
    HB_BOOL     bMemo;
 
+   if( hb_cdxexAuditBlockedByError( pEx ) )
+   {
+      hb_errRT_BASE( EG_WRITE, 2030,
+         "DBFCDXEX audit sink has previously failed on this work area; "
+         "write refused until the table is closed and reopened",
+         "DBFCDXEX_PUTVALUE", 0 );
+      return HB_FAILURE;
+   }
+
+   /* Capture old value for audit (typed compare).  Routes through SELF
+    * (our own getValue) so memos decrypt correctly.  Anti-recursion flag
+    * prevents a GETVALUE audit event for this synthetic read.             */
+   if( pEx->fAudited && ! pEx->fAuditInFlight && ! pArea->fEof &&
+       pDbf->ulRecNo != 0 )
+   {
+      pOldItem = hb_itemNew( NULL );
+      pEx->fAuditInFlight = HB_TRUE;
+      if( SELF_GETVALUE( pArea, uiIndex, pOldItem ) != HB_SUCCESS )
+      {
+         hb_itemRelease( pOldItem );
+         pOldItem = NULL;
+      }
+      pEx->fAuditInFlight = HB_FALSE;
+   }
+
    if( ! pEx->fCryptoActive || ! pEx->fOnDiskEncrypted || pArea->fEof || pDbf->ulRecNo == 0 )
-      return SUPER_PUTVALUE( pArea, uiIndex, pItem );
+   {
+      errCode = SUPER_PUTVALUE( pArea, uiIndex, pItem );
+      goto audit_and_return;
+   }
 
    bMemo = ( uiIndex >= 1 && uiIndex <= pArea->uiFieldCount &&
              ( pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_MEMO ||
@@ -753,6 +1015,8 @@ static HB_ERRCODE hb_cdxexPutValue( AREAP pArea, HB_USHORT uiIndex,
     * explicitly rather than leak content silently.                        */
    if( bMemo && ! HB_IS_STRING( pItem ) && ! HB_IS_NIL( pItem ) )
    {
+      if( pOldItem )
+         hb_itemRelease( pOldItem );
       hb_errRT_BASE( EG_UNSUPPORTED, 2013,
          "Non-string memo values are not supported on encrypted "
          "DBFCDXEX tables; serialize to a string before REPLACE",
@@ -781,6 +1045,41 @@ static HB_ERRCODE hb_cdxexPutValue( AREAP pArea, HB_USHORT uiIndex,
 
    if( pEncItem )
       hb_itemRelease( pEncItem );
+
+audit_and_return:
+   if( errCode == HB_SUCCESS && pEx->fAudited && ! pEx->fAuditInFlight )
+   {
+      HB_BOOL fChanged = HB_TRUE;
+      if( pOldItem )
+         fChanged = ! hb_itemEqual( pOldItem, pItem );
+      if( fChanged )
+      {
+         char     szField[ 32 ];
+         PHB_ITEM pExtras = NULL;
+         HB_BOOL  fIsMemo;
+         szField[ 0 ] = '\0';
+         SUPER_FIELDNAME( pArea, uiIndex, szField );
+         fIsMemo = ( uiIndex >= 1 && uiIndex <= pArea->uiFieldCount &&
+                     ( pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_MEMO ||
+                       pArea->lpFields[ uiIndex - 1 ].uiType == HB_FT_ANY ) );
+         if( fIsMemo )
+         {
+            PHB_ITEM pKey = hb_itemPutC( NULL, "is_memo" );
+            PHB_ITEM pVal = hb_itemPutL( NULL, HB_TRUE );
+            pExtras = hb_hashNew( NULL );
+            hb_hashAdd( pExtras, pKey, pVal );
+            hb_itemRelease( pKey );
+            hb_itemRelease( pVal );
+         }
+         if( hb_cdxexAuditEmit( pEx, CDXEX_CMD_PUTVALUE, szField,
+                                 pOldItem, pItem, pExtras ) != HB_SUCCESS )
+            errCode = HB_FAILURE;
+         if( pExtras )
+            hb_itemRelease( pExtras );
+      }
+   }
+   if( pOldItem )
+      hb_itemRelease( pOldItem );
 
    return errCode;
 }
@@ -851,6 +1150,10 @@ static HB_ERRCODE hb_cdxexNewArea( AREAP pArea )
       pEx->fRecClear        = HB_FALSE;
       pEx->pDecBuf          = NULL;
       pEx->ulDecRec         = 0;
+      pEx->fAudited         = HB_FALSE;
+      pEx->fAuditRead       = HB_FALSE;
+      pEx->fAuditInFlight   = HB_FALSE;
+      pEx->fAuditSinkError  = HB_FALSE;
    }
    return errCode;
 }
@@ -867,29 +1170,49 @@ static void hb_cdxexSaltNonceRecompute( LPCDXEXAREA pEx )
    pEx->ullSaltNonce = n;
 }
 
-/* Run the engine's fn_derive(password, salt). Password is retained in
- * pEx->szPendPass so later salt rotations (Encrypt/DecryptTable) can
- * re-derive. It is zeroed at Close/NewArea.
+/* Derive the AES key from pEx->szPendPass + pEx->aSalt, dispatching on
+ * pEx->bFmtVer:
+ *   0x01 -> single HMAC-SHA256 over the full 10-byte salt (legacy, engine).
+ *   0x02 -> PBKDF2-HMAC-SHA256 with the 8-byte salt prefix and
+ *           pEx->u16IterKib * 1024 iterations (opt-in).
+ * Password is retained in pEx->szPendPass so later salt rotations
+ * (Encrypt/DecryptTable, Pack) can re-derive.  Zeroed at Close/NewArea.
  *
- * Returns HB_TRUE on success. HB_FALSE means the engine's underlying
- * primitive failed (e.g. BCrypt unavailable) -- callers MUST propagate
- * this as an error. fCryptoActive stays FALSE in that case.              */
+ * Returns HB_TRUE on success. HB_FALSE means the underlying primitive
+ * failed -- callers MUST propagate this as an error. fCryptoActive stays
+ * FALSE in that case.                                                     */
 static HB_BOOL hb_cdxexDeriveKey( LPCDXEXAREA pEx )
 {
-   if( pEx->pEngine && pEx->pEngine->fn_derive )
+   HB_BOOL fOk = HB_FALSE;
+
+   if( ! pEx->pEngine )
+      return HB_FALSE;
+
+   if( pEx->bFmtVer == HB_CDXEX_HDR_FMT_VER_V2 )
    {
-      if( ! pEx->pEngine->fn_derive( pEx->szPendPass,
-                                     pEx->aSalt, HB_CDXEX_HDR_SALT_LEN,
-                                     pEx->aKey ) )
-      {
-         pEx->fCryptoActive = HB_FALSE;
+      HB_U32 u32Iter = ( HB_U32 ) pEx->u16IterKib *
+                       ( HB_U32 ) HB_CDXEX_PBKDF2_UNIT;
+      if( u32Iter == 0 )
          return HB_FALSE;
-      }
-      hb_cdxexSaltNonceRecompute( pEx );
-      pEx->fCryptoActive = HB_TRUE;
-      return HB_TRUE;
+      fOk = s_aesDerivePBKDF2( pEx->szPendPass,
+                               pEx->aSalt, HB_CDXEX_HDR_SALT_LEN_V2,
+                               u32Iter, pEx->aKey );
    }
-   return HB_FALSE;
+   else if( pEx->pEngine->fn_derive )
+   {
+      fOk = pEx->pEngine->fn_derive( pEx->szPendPass,
+                                     pEx->aSalt, HB_CDXEX_HDR_SALT_LEN,
+                                     pEx->aKey );
+   }
+
+   if( ! fOk )
+   {
+      pEx->fCryptoActive = HB_FALSE;
+      return HB_FALSE;
+   }
+   hb_cdxexSaltNonceRecompute( pEx );
+   pEx->fCryptoActive = HB_TRUE;
+   return HB_TRUE;
 }
 
 /* Resolve password for this USE/CREATE and stash into pEx.
@@ -918,6 +1241,11 @@ static void hb_cdxexActivateCrypto( LPCDXEXAREA pEx )
    {
       pEx->pEngine = pEng;
       hb_strncpy( pEx->szPendPass, szPass, sizeof( pEx->szPendPass ) - 1 );
+      /* Propagate the current global KDF opt-in (fmt + iter) to the area.
+       * Open overwrites these from the on-disk fmt byte; Create keeps them
+       * so the new file gets stamped with the opt-in format.             */
+      pEx->bFmtVer    = s_bGeneralFmt;
+      pEx->u16IterKib = s_u16GeneralIterKib;
    }
    s_szPendingPass[ 0 ] = '\0';  /* one-shot consumed */
 }
@@ -956,6 +1284,7 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
             "DBFCDXEX_PACK was interrupted; table may be inconsistent. "
             "Restore from backup and delete the .pack.lock sidecar.",
             "DBFCDXEX_OPEN", 0 );
+         hb_cdxexAuditOpenDenied( pOpenInfo, 2016 );
          return HB_FAILURE;
       }
       hb_xfree( szLck );
@@ -1011,13 +1340,42 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
             "Password required: table is encrypted but no DBFCDXEX "
             "password is active (call DbfcdxexSetup or USE ... PASSWORD)",
             "DBFCDXEX_OPEN", 0 );
+         hb_cdxexAuditOpenDenied( pOpenInfo, 2017 );
          return HB_FAILURE;
       }
 
       /* Arm crypto state BEFORE SUPER_OPEN so page-0 of any auto-opened
-       * production CDX is decrypted by our hook on first read.           */
-      memcpy( pEx->aSalt, hdr + HB_CDXEX_HDR_SALT_OFS,
-              HB_CDXEX_HDR_SALT_LEN );
+       * production CDX is decrypted by our hook on first read.
+       *
+       * Read format byte to decide KDF path:
+       *   0x02 -> PBKDF2, salt is 8 B at 0x0C..0x13 + iter u16 LE at 0x14.
+       *   else -> fmt 0x01, salt is 10 B at 0x0C..0x15 (legacy).
+       * Any other value fails the canary check below and raises 2009.    */
+      pEx->bFmtVer = hdr[ HB_CDXEX_HDR_FMT_OFS ];
+      if( pEx->bFmtVer == HB_CDXEX_HDR_FMT_VER_V2 )
+      {
+         memset( pEx->aSalt, 0, HB_CDXEX_HDR_SALT_LEN );
+         memcpy( pEx->aSalt, hdr + HB_CDXEX_HDR_SALT_OFS,
+                 HB_CDXEX_HDR_SALT_LEN_V2 );
+         pEx->u16IterKib = ( HB_U16 )
+            ( ( HB_U16 ) hdr[ HB_CDXEX_HDR_ITER_OFS     ] |
+              ( ( HB_U16 ) hdr[ HB_CDXEX_HDR_ITER_OFS + 1 ] << 8 ) );
+         if( pEx->u16IterKib == 0 )
+         {
+            hb_errRT_BASE( EG_OPEN, 2018,
+               "Encrypted header declares fmt 0x02 but iteration counter "
+               "is zero (file corrupted or truncated)",
+               "DBFCDXEX_OPEN", 0 );
+            hb_cdxexAuditOpenDenied( pOpenInfo, 2018 );
+            return HB_FAILURE;
+         }
+      }
+      else
+      {
+         memcpy( pEx->aSalt, hdr + HB_CDXEX_HDR_SALT_OFS,
+                 HB_CDXEX_HDR_SALT_LEN );
+         pEx->u16IterKib = 0;
+      }
       pEx->fOnDiskEncrypted = HB_TRUE;
       if( ! hb_cdxexDeriveKey( pEx ) )
       {
@@ -1025,6 +1383,7 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
          hb_errRT_BASE( EG_OPEN, 2005,
             "Key derivation failed (crypto primitive unavailable)",
             "DBFCDXEX_OPEN", 0 );
+         hb_cdxexAuditOpenDenied( pOpenInfo, 2005 );
          return HB_FAILURE;
       }
 
@@ -1050,6 +1409,7 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
             pEx->szPendPass[ 0 ]  = '\0';
             hb_errRT_BASE( EG_OPEN, 2009,
                "Invalid password", "DBFCDXEX_OPEN", 0 );
+            hb_cdxexAuditOpenDenied( pOpenInfo, 2009 );
             return HB_FAILURE;
          }
       }
@@ -1106,6 +1466,7 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
                   "Index file is not encrypted or is incompatible -- "
                   "delete the .cdx and REINDEX, or re-encrypt the table",
                   "DBFCDXEX_OPEN", 0 );
+               hb_cdxexAuditOpenDenied( pOpenInfo, 2018 );
                return HB_FAILURE;
             }
          }
@@ -1114,7 +1475,10 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
 
    errCode = SUPER_OPEN( pArea, pOpenInfo );
    if( errCode != HB_SUCCESS )
+   {
+      hb_cdxexAuditOpenDenied( pOpenInfo, ( int ) errCode );
       return errCode;
+   }
 
    /* Plain table opened via DBFCDXEX with an active password: derive a
     * provisional key over the zero salt so fCryptoActive becomes TRUE.
@@ -1129,6 +1493,27 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
       if( ! hb_cdxexDeriveKey( pEx ) )
          pEx->fCryptoActive = HB_FALSE;  /* best-effort; EncryptTable will error later */
    }
+
+   /* Sprint 2: resolve audit identity + emit OPEN.
+    * Sprint 8 Fase C.1: strict policy -- if the OPEN audit emit fails we
+    * close the area and propagate HB_FAILURE so the caller does not get
+    * a half-audited handle.                                             */
+   {
+      DBFAREAP pDbf  = &pEx->cdxarea.dbfarea;
+      const char * szPath = pDbf->szDataFileName ? pDbf->szDataFileName :
+                            ( pOpenInfo && pOpenInfo->abName ? pOpenInfo->abName : "" );
+      cdxex_audit_resolve_for( szPath, &pEx->fAudited, &pEx->fAuditRead );
+      if( pEx->fAudited )
+      {
+         HB_ERRCODE rcEmit = hb_cdxexAuditEmit( pEx, CDXEX_CMD_OPEN,
+                                                NULL, NULL, NULL, NULL );
+         if( rcEmit != HB_SUCCESS )
+         {
+            SELF_CLOSE( pArea );
+            return HB_FAILURE;
+         }
+      }
+   }
    return HB_SUCCESS;
 }
 
@@ -1138,11 +1523,16 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
 static HB_ERRCODE hb_cdxexCreate( AREAP pArea, LPDBOPENINFO pOpenInfo )
 {
    LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+   HB_ERRCODE  errCode;
 
    hb_cdxexActivateCrypto( pEx );
    if( pEx->pEngine && pEx->szPendPass[ 0 ] )
    {
-      hb_cdxexGenRandom( pEx->aSalt, HB_CDXEX_HDR_SALT_LEN );
+      HB_SIZE nSaltBytes = ( pEx->bFmtVer == HB_CDXEX_HDR_FMT_VER_V2 )
+                           ? HB_CDXEX_HDR_SALT_LEN_V2
+                           : HB_CDXEX_HDR_SALT_LEN;
+      memset( pEx->aSalt, 0, HB_CDXEX_HDR_SALT_LEN );
+      hb_cdxexGenRandom( pEx->aSalt, nSaltBytes );
       pEx->fOnDiskEncrypted = HB_TRUE;
       if( ! hb_cdxexDeriveKey( pEx ) )
       {
@@ -1153,7 +1543,29 @@ static HB_ERRCODE hb_cdxexCreate( AREAP pArea, LPDBOPENINFO pOpenInfo )
          return HB_FAILURE;
       }
    }
-   return SUPER_CREATE( pArea, pOpenInfo );
+   errCode = SUPER_CREATE( pArea, pOpenInfo );
+
+   if( errCode == HB_SUCCESS )
+   {
+      DBFAREAP pDbf  = &pEx->cdxarea.dbfarea;
+      const char * szPath = pDbf->szDataFileName ? pDbf->szDataFileName :
+                            ( pOpenInfo && pOpenInfo->abName ? pOpenInfo->abName : "" );
+      cdxex_audit_resolve_for( szPath, &pEx->fAudited, &pEx->fAuditRead );
+      if( pEx->fAudited )
+      {
+         /* Sprint 8 Fase C.1: strict -- fail CREATE if the audit emit
+          * fails so the caller does not continue with a half-audited
+          * freshly-created table.                                       */
+         HB_ERRCODE rcEmit = hb_cdxexAuditEmit( pEx, CDXEX_CMD_CREATE,
+                                                NULL, NULL, NULL, NULL );
+         if( rcEmit != HB_SUCCESS )
+         {
+            SELF_CLOSE( pArea );
+            return HB_FAILURE;
+         }
+      }
+   }
+   return errCode;
 }
 
 /* writeDBHeader: with the marker at 0x16 and mirrored into the parent's
@@ -1177,7 +1589,24 @@ static HB_ERRCODE hb_cdxexWriteDBHeader( AREAP pArea )
 static HB_ERRCODE hb_cdxexClose( AREAP pArea )
 {
    LPCDXEXAREA pEx     = ( LPCDXEXAREA ) pArea;
-   HB_ERRCODE  errCode = SUPER_CLOSE( pArea );
+   HB_ERRCODE  errCode;
+   HB_ERRCODE  auditRc = HB_SUCCESS;
+
+   /* Emit CLOSE BEFORE SUPER_CLOSE so szDataFileName is still valid.  A
+    * sink failure is remembered and propagated AFTER SUPER_CLOSE so the
+    * table is always actually closed (closing must complete).            */
+   if( pEx->fAudited && ! pEx->fAuditSinkError )
+   {
+      pEx->fAuditInFlight = HB_TRUE;
+      auditRc = cdxex_audit_emit_c(
+         pEx->cdxarea.dbfarea.szDataFileName ? pEx->cdxarea.dbfarea.szDataFileName : "",
+         CDXEX_CMD_CLOSE, NULL, NULL, NULL, NULL );
+      pEx->fAuditInFlight = HB_FALSE;
+   }
+
+   errCode = SUPER_CLOSE( pArea );
+   if( errCode == HB_SUCCESS && auditRc != HB_SUCCESS )
+      errCode = auditRc;
 
    pEx->pEngine          = NULL;
    memset( pEx->aKey,  0, sizeof( pEx->aKey  ) );
@@ -1189,6 +1618,10 @@ static HB_ERRCODE hb_cdxexClose( AREAP pArea )
    pEx->fRecClear        = HB_FALSE;
    pEx->pDecBuf          = NULL;
    pEx->ulDecRec         = 0;
+   pEx->fAudited         = HB_FALSE;
+   pEx->fAuditRead       = HB_FALSE;
+   pEx->fAuditInFlight   = HB_FALSE;
+   pEx->fAuditSinkError  = HB_FALSE;
 
    return errCode;
 }
@@ -1237,9 +1670,34 @@ static HB_ERRCODE hb_cdxexPack( AREAP pArea )
    HB_ERRCODE   errCode = HB_SUCCESS;
    char *       szLock  = NULL;
    PHB_FILE     pLock   = NULL;
+   HB_ULONG     ulBefore = pDbf->ulRecCount;
+
+   if( hb_cdxexAuditBlockedByError( pEx ) )
+   {
+      hb_errRT_BASE( EG_WRITE, 2030,
+         "DBFCDXEX audit sink has previously failed on this work area",
+         "DBFCDXEX_PACK", 0 );
+      return HB_FAILURE;
+   }
 
    if( ! pEx->fOnDiskEncrypted )
-      return SUPER_PACK( pArea );
+   {
+      errCode = SUPER_PACK( pArea );
+      if( errCode == HB_SUCCESS && pEx->fAudited )
+      {
+         PHB_ITEM pExtras = hb_hashNew( NULL );
+         PHB_ITEM pK, pV;
+         pK = hb_itemPutC( NULL, "recno_before" ); pV = hb_itemPutNL( NULL, ulBefore );
+         hb_hashAdd( pExtras, pK, pV ); hb_itemRelease( pK ); hb_itemRelease( pV );
+         pK = hb_itemPutC( NULL, "recno_after" );  pV = hb_itemPutNL( NULL, pDbf->ulRecCount );
+         hb_hashAdd( pExtras, pK, pV ); hb_itemRelease( pK ); hb_itemRelease( pV );
+         if( hb_cdxexAuditEmit( pEx, CDXEX_CMD_PACK, NULL, NULL, NULL, pExtras ) !=
+             HB_SUCCESS )
+            errCode = HB_FAILURE;
+         hb_itemRelease( pExtras );
+      }
+      return errCode;
+   }
 
    if( pDbf->fShared )
    {
@@ -1322,7 +1780,11 @@ static HB_ERRCODE hb_cdxexPack( AREAP pArea )
        * with nonce based on the NEW recno. */
       if( errCode == HB_SUCCESS )
       {
-         hb_cdxexGenRandom( pEx->aSalt, HB_CDXEX_HDR_SALT_LEN );
+         HB_SIZE nSaltBytes = ( pEx->bFmtVer == HB_CDXEX_HDR_FMT_VER_V2 )
+                              ? HB_CDXEX_HDR_SALT_LEN_V2
+                              : HB_CDXEX_HDR_SALT_LEN;
+         memset( pEx->aSalt, 0, HB_CDXEX_HDR_SALT_LEN );
+         hb_cdxexGenRandom( pEx->aSalt, nSaltBytes );
          if( ! hb_cdxexDeriveKey( pEx ) )
             errCode = HB_FAILURE;
       }
@@ -1373,6 +1835,20 @@ static HB_ERRCODE hb_cdxexPack( AREAP pArea )
       if( errCode == HB_SUCCESS )
          hb_fileDelete( szLock );
       hb_xfree( szLock );
+   }
+
+   if( errCode == HB_SUCCESS && pEx->fAudited )
+   {
+      PHB_ITEM pExtras = hb_hashNew( NULL );
+      PHB_ITEM pK, pV;
+      pK = hb_itemPutC( NULL, "recno_before" ); pV = hb_itemPutNL( NULL, ulBefore );
+      hb_hashAdd( pExtras, pK, pV ); hb_itemRelease( pK ); hb_itemRelease( pV );
+      pK = hb_itemPutC( NULL, "recno_after" );  pV = hb_itemPutNL( NULL, pDbf->ulRecCount );
+      hb_hashAdd( pExtras, pK, pV ); hb_itemRelease( pK ); hb_itemRelease( pV );
+      if( hb_cdxexAuditEmit( pEx, CDXEX_CMD_PACK, NULL, NULL, NULL, pExtras ) !=
+          HB_SUCCESS )
+         errCode = HB_FAILURE;
+      hb_itemRelease( pExtras );
    }
 
    return errCode;
@@ -1522,19 +1998,102 @@ static HB_ERRCODE hb_cdxexDeleted( AREAP pArea, HB_BOOL * pDeleted )
 static HB_ERRCODE hb_cdxexDeleteRec( AREAP pArea )
 {
    LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+   HB_BOOL     fWasDeleted = HB_FALSE;
+   HB_ERRCODE  errCode;
+
+   if( hb_cdxexAuditBlockedByError( pEx ) )
+   {
+      hb_errRT_BASE( EG_WRITE, 2030,
+         "DBFCDXEX audit sink has previously failed on this work area",
+         "DBFCDXEX_DELETE", 0 );
+      return HB_FAILURE;
+   }
+
+   if( pEx->fAudited )
+      SUPER_DELETED( pArea, &fWasDeleted );
 
    if( pEx->fCryptoActive && pEx->fOnDiskEncrypted )
       hb_cdxexEnsureDecrypted( pEx );
-   return SUPER_DELETE( pArea );
+   errCode = SUPER_DELETE( pArea );
+
+   if( errCode == HB_SUCCESS && pEx->fAudited && ! fWasDeleted )
+   {
+      if( hb_cdxexAuditEmit( pEx, CDXEX_CMD_DELETE, NULL, NULL, NULL, NULL ) !=
+          HB_SUCCESS )
+         errCode = HB_FAILURE;
+   }
+   return errCode;
 }
 
 static HB_ERRCODE hb_cdxexRecall( AREAP pArea )
 {
    LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+   HB_BOOL     fWasDeleted = HB_FALSE;
+   HB_ERRCODE  errCode;
+
+   if( hb_cdxexAuditBlockedByError( pEx ) )
+   {
+      hb_errRT_BASE( EG_WRITE, 2030,
+         "DBFCDXEX audit sink has previously failed on this work area",
+         "DBFCDXEX_RECALL", 0 );
+      return HB_FAILURE;
+   }
+
+   if( pEx->fAudited )
+      SUPER_DELETED( pArea, &fWasDeleted );
 
    if( pEx->fCryptoActive && pEx->fOnDiskEncrypted )
       hb_cdxexEnsureDecrypted( pEx );
-   return SUPER_RECALL( pArea );
+   errCode = SUPER_RECALL( pArea );
+
+   if( errCode == HB_SUCCESS && pEx->fAudited && fWasDeleted )
+   {
+      if( hb_cdxexAuditEmit( pEx, CDXEX_CMD_RECALL, NULL, NULL, NULL, NULL ) !=
+          HB_SUCCESS )
+         errCode = HB_FAILURE;
+   }
+   return errCode;
+}
+
+/* zap: new override for Sprint 2 audit.  Capture the pre-ZAP count in
+ * cargo, delegate, and emit after success.  The parent CDX handles the
+ * actual truncation (DBF rec count + CDX reindex).                     */
+static HB_ERRCODE hb_cdxexZap( AREAP pArea )
+{
+   LPCDXEXAREA pEx     = ( LPCDXEXAREA ) pArea;
+   DBFAREAP    pDbf    = &pEx->cdxarea.dbfarea;
+   HB_ULONG    ulBefore = 0;
+   HB_ERRCODE  errCode;
+
+   if( hb_cdxexAuditBlockedByError( pEx ) )
+   {
+      hb_errRT_BASE( EG_WRITE, 2030,
+         "DBFCDXEX audit sink has previously failed on this work area",
+         "DBFCDXEX_ZAP", 0 );
+      return HB_FAILURE;
+   }
+
+   if( pEx->fAudited )
+      ulBefore = pDbf->ulRecCount;
+
+   errCode = SUPER_ZAP( pArea );
+
+   if( errCode == HB_SUCCESS && pEx->fAudited )
+   {
+      PHB_ITEM pExtras = hb_hashNew( NULL );
+      PHB_ITEM pVal, pKey;
+
+      pKey = hb_itemPutC( NULL, "recno_before" );
+      pVal = hb_itemPutNL( NULL, ulBefore );
+      hb_hashAdd( pExtras, pKey, pVal );
+      hb_itemRelease( pKey ); hb_itemRelease( pVal );
+
+      if( hb_cdxexAuditEmit( pEx, CDXEX_CMD_ZAP, NULL, NULL, NULL, pExtras ) !=
+          HB_SUCCESS )
+         errCode = HB_FAILURE;
+      hb_itemRelease( pExtras );
+   }
+   return errCode;
 }
 
 /* sort: SORT TO <plain destination> on an encrypted source is the same
@@ -1617,7 +2176,7 @@ static const RDDFUNCS cdxexTable =
    ( DBENTRYP_VS )    hb_cdxexSort,       /* sort       */
    ( DBENTRYP_VT )    hb_cdxexTrans,      /* trans      */
    ( DBENTRYP_VT )    hb_cdxexTransRec,   /* transRec   */
-   ( DBENTRYP_V )     NULL,               /* zap        */
+   ( DBENTRYP_V )     hb_cdxexZap,        /* zap        */
 
    /* Relational Methods */
    ( DBENTRYP_VR )    NULL,  /* childEnd      */
@@ -1829,27 +2388,38 @@ HB_CALL_ON_STARTUP_END( _hb_dbfcdxex_rdd_init_ )
    ====================================================================== */
 
 /*
- * DbfcdxexSetup( cPassword ) -> NIL
+ * DbfcdxexSetup( cPassword [, hOpts] ) -> NIL
  *
  * Sets the application-wide "general" password used by subsequent USE /
  * dbCreate calls on DBFCDXEX areas that do not carry an explicit
  * per-table password.  Sticky: survives across opens until replaced or
  * explicitly cleared (call with no args).
  *
- * Engine is always "aes256" since v1.0 (the only shipped engine).
+ * Engine is always "aes256".  Optional hOpts (hash) selects the KDF:
+ *   "kdf"        => "HMAC" (default, fmt 0x01) or "PBKDF2" (fmt 0x02)
+ *   "iterations" => PBKDF2 iteration count (rounded down to multiples of
+ *                   1024, clamped to [1024, 67 107 840]).  Required when
+ *                   kdf == "PBKDF2"; ignored otherwise.
  *
  * Raises EG_ARG (subcode 2008) if called with an empty / non-string
- * password.  Call with no args to clear the general password.             */
+ * password or invalid opts.  Call with no args to clear both the general
+ * password and the KDF opt-in (reverts to fmt 0x01 default).              */
 HB_FUNC( DBFCDXEXSETUP )
 {
    if( hb_pcount() == 0 )
    {
       s_szGeneralPass[ 0 ] = '\0';
+      s_bGeneralFmt        = HB_CDXEX_HDR_FMT_VER;
+      s_u16GeneralIterKib  = 0;
       return;
    }
 
    {
-      const char * szPass = hb_parc( 1 );
+      const char * szPass    = hb_parc( 1 );
+      PHB_ITEM     pOpts     = hb_param( 2, HB_IT_HASH );
+      PHB_ITEM     pOptsRaw  = hb_param( 2, HB_IT_ANY );
+      HB_BYTE      bFmt      = HB_CDXEX_HDR_FMT_VER;
+      HB_U32       u32Iter   = 0;
 
       if( ! szPass || ! *szPass )
       {
@@ -1870,8 +2440,128 @@ HB_FUNC( DBFCDXEXSETUP )
          return;
       }
 
+      /* 2nd arg, if present, must be a hash.  Silent accept of anything
+       * else hid typos like DbfcdxexSetup(cPass, "PBKDF2").               */
+      if( pOptsRaw && ! HB_IS_NIL( pOptsRaw ) && ! pOpts )
+      {
+         hb_errRT_BASE( EG_ARG, 2008,
+            "hOpts must be a hash of options (e.g. { \"kdf\" => \"PBKDF2\", "
+            "\"iterations\" => 100000 })",
+            "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+         return;
+      }
+
+      if( pOpts )
+      {
+         PHB_ITEM pKdf  = hb_hashGetCItemPtr( pOpts, "kdf" );
+         PHB_ITEM pIter = hb_hashGetCItemPtr( pOpts, "iterations" );
+         HB_SIZE  nLen  = hb_hashLen( pOpts );
+         HB_SIZE  i;
+
+         /* Reject unknown keys instead of ignoring them silently.  Typo
+          * like "iteration" (missing -s) would otherwise fall back to
+          * default without the caller noticing.                           */
+         for( i = 1; i <= nLen; ++i )
+         {
+            PHB_ITEM pKey = hb_hashGetKeyAt( pOpts, i );
+            const char * szKey = pKey ? hb_itemGetCPtr( pKey ) : NULL;
+            if( ! szKey || ! *szKey )
+            {
+               hb_errRT_BASE( EG_ARG, 2008,
+                  "hOpts contains an invalid (non-string / empty) key",
+                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+               return;
+            }
+            if( strcmp( szKey, "kdf" ) != 0 &&
+                strcmp( szKey, "iterations" ) != 0 )
+            {
+               char szMsg[ 128 ];
+               hb_snprintf( szMsg, sizeof( szMsg ),
+                  "hOpts contains unknown key \"%.60s\" "
+                  "(valid: \"kdf\", \"iterations\")", szKey );
+               hb_errRT_BASE( EG_ARG, 2008, szMsg,
+                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+               return;
+            }
+         }
+
+         if( pKdf )
+         {
+            const char * szKdf;
+            if( ! HB_IS_STRING( pKdf ) )
+            {
+               hb_errRT_BASE( EG_ARG, 2008,
+                  "hOpts[\"kdf\"] must be a string (\"HMAC\" or \"PBKDF2\")",
+                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+               return;
+            }
+            szKdf = hb_itemGetCPtr( pKdf );
+            if( hb_stricmp( szKdf, "PBKDF2" ) == 0 )
+               bFmt = HB_CDXEX_HDR_FMT_VER_V2;
+            else if( hb_stricmp( szKdf, "HMAC" ) == 0 ||
+                     hb_stricmp( szKdf, "" ) == 0 )
+               bFmt = HB_CDXEX_HDR_FMT_VER;
+            else
+            {
+               hb_errRT_BASE( EG_ARG, 2008,
+                  "hOpts[\"kdf\"] must be \"HMAC\" or \"PBKDF2\"",
+                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+               return;
+            }
+         }
+
+         if( bFmt == HB_CDXEX_HDR_FMT_VER_V2 )
+         {
+            HB_LONG nIter;
+
+            if( ! pIter )
+               nIter = ( HB_LONG ) HB_CDXEX_PBKDF2_ITER_DEF;
+            else if( ! HB_IS_NUMERIC( pIter ) )
+            {
+               hb_errRT_BASE( EG_ARG, 2008,
+                  "hOpts[\"iterations\"] must be numeric",
+                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+               return;
+            }
+            else
+               nIter = hb_itemGetNL( pIter );
+
+            if( nIter < HB_CDXEX_PBKDF2_ITER_MIN ||
+                nIter > ( HB_LONG ) HB_CDXEX_PBKDF2_ITER_MAX )
+            {
+               char szMsg[ 160 ];
+               hb_snprintf( szMsg, sizeof( szMsg ),
+                  "hOpts[\"iterations\"] = %ld out of range "
+                  "[%d, %u]", ( long ) nIter,
+                  HB_CDXEX_PBKDF2_ITER_MIN,
+                  ( unsigned ) HB_CDXEX_PBKDF2_ITER_MAX );
+               hb_errRT_BASE( EG_ARG, 2008, szMsg,
+                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+               return;
+            }
+
+            /* Snap to multiple of HB_CDXEX_PBKDF2_UNIT (1024).  Snapping
+             * truncates towards zero; the caller gets the floor, which
+             * stays within the validated [MIN, MAX] range.                */
+            u32Iter = ( HB_U32 ) ( nIter / HB_CDXEX_PBKDF2_UNIT ) *
+                      ( HB_U32 ) HB_CDXEX_PBKDF2_UNIT;
+            if( u32Iter < HB_CDXEX_PBKDF2_ITER_MIN )
+               u32Iter = HB_CDXEX_PBKDF2_ITER_MIN;
+         }
+         else if( pIter )
+         {
+            hb_errRT_BASE( EG_ARG, 2008,
+               "hOpts[\"iterations\"] only applies when "
+               "hOpts[\"kdf\"] == \"PBKDF2\"",
+               "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+            return;
+         }
+      }
+
       hb_strncpy( s_szGeneralPass, szPass,
                   sizeof( s_szGeneralPass ) - 1 );
+      s_bGeneralFmt       = bFmt;
+      s_u16GeneralIterKib = ( HB_U16 ) ( u32Iter / HB_CDXEX_PBKDF2_UNIT );
    }
 }
 
@@ -1908,6 +2598,76 @@ HB_FUNC( DBFCDXEXSETPENDINGPASS )
                sizeof( s_szPendingPass ) - 1 );
 }
 
+/* Internal C entry for cdxex_audit.c sinks: arm the per-table pending
+ * password without going through the Harbour VM.  Same semantics as
+ * DBFCDXEXSETPENDINGPASS but callable from C.                          */
+void hb_cdxexSetPendingPasswordC( const char * szPass )
+{
+   if( ! szPass || ! *szPass )
+      return;
+   if( strlen( szPass ) > sizeof( s_szPendingPass ) - 1 )
+      return;
+   hb_strncpy( s_szPendingPass, szPass,
+               sizeof( s_szPendingPass ) - 1 );
+}
+
+/* Internal C entry for cdxex_audit.c sinks: read the application-wide
+ * general password set by DbfcdxexSetup().  Returns NULL when none is
+ * active.  Used by the audit DBF sink as a fallback when InitAudit was
+ * called without a sink-specific password.                             */
+const char * hb_cdxexGetGeneralPasswordC( void )
+{
+   return s_szGeneralPass[ 0 ] ? s_szGeneralPass : NULL;
+}
+
+/* Sprint 8 Fase B: refresh audit resolution for a single open area.    */
+static HB_ERRCODE s_cdxex_refresh_area_audit( AREAP pArea, void * cargo )
+{
+   HB_SYMBOL_UNUSED( cargo );
+   if( pArea && pArea->rddID == s_cdxexRddId )
+   {
+      LPCDXEXAREA  pEx   = ( LPCDXEXAREA ) pArea;
+      DBFAREAP     pDbf  = &pEx->cdxarea.dbfarea;
+      const char * szPath = pDbf->szDataFileName ? pDbf->szDataFileName : "";
+      if( szPath && *szPath )
+      {
+         HB_BOOL fAud = HB_FALSE, fRead = HB_FALSE;
+         cdxex_audit_resolve_for( szPath, &fAud, &fRead );
+         pEx->fAudited   = fAud;
+         pEx->fAuditRead = fRead;
+      }
+   }
+   return HB_SUCCESS;
+}
+
+/* Sprint 8 Fase B: iterate every open work area and update
+ * fAudited/fAuditRead so CDXEx_Audit() calls made AFTER a USE take
+ * effect on the already-open table.                                    */
+void hb_cdxexRefreshAuditAll( void )
+{
+   hb_rddIterateWorkAreas( s_cdxex_refresh_area_audit, NULL );
+}
+
+/* Sprint 8 Fase C.4: clear the sticky per-area sink-error flag on
+ * every open DBFCDXEX area.  Called from CDXEX_INITAUDIT so a fresh
+ * sink lifts the "write refused" state introduced by a previous
+ * dispatch failure.                                                    */
+static HB_ERRCODE s_cdxex_clear_area_sink_err( AREAP pArea, void * cargo )
+{
+   HB_SYMBOL_UNUSED( cargo );
+   if( pArea && pArea->rddID == s_cdxexRddId )
+   {
+      LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+      pEx->fAuditSinkError = HB_FALSE;
+   }
+   return HB_SUCCESS;
+}
+
+void hb_cdxexClearAuditSinkErrorAll( void )
+{
+   hb_rddIterateWorkAreas( s_cdxex_clear_area_sink_err, NULL );
+}
+
 /* ======================================================================
    PART 10 - Table management API (similar to AdsEncryptTable / AdsIsTableEncrypted)
 
@@ -1936,11 +2696,14 @@ static HB_BOOL hb_cdxexCurArea( LPCDXEXAREA * ppEx )
 }
 
 /* Helper: stamp (or clear) the on-disk encryption header fields.
- *   bSet == HB_TRUE  : writes salt (10 B at 0x0C), ORs bit 0x02 at 0x16,
- *                       writes format version at 0x17, and the encrypted
- *                       canary (4 B at 0x18).  Key must already be derived.
- *   bSet == HB_FALSE : zeroes salt, clears marker bit, zeroes version and
- *                       canary slots so a decrypted table shows no trace.
+ *   bSet == HB_TRUE  : writes the 10-byte salt slot at 0x0C..0x15 (salt
+ *                      alone for fmt 0x01; salt[0..7] + iter LE at [8..9]
+ *                      for fmt 0x02), ORs bit 0x02 at 0x16, writes the
+ *                      format version at 0x17, and the encrypted canary
+ *                      (4 B at 0x18).  Key must already be derived.
+ *   bSet == HB_FALSE : zeroes salt slot, clears marker bit, zeroes
+ *                      version and canary so a decrypted table shows no
+ *                      trace.
  * Also pokes the parent's cached dbfHeader image at the same offsets so
  * every subsequent SUPER_WRITEDBHEADER carries the marker without any
  * window where the on-disk byte goes back to 0 between the parent write
@@ -1948,7 +2711,7 @@ static HB_BOOL hb_cdxexCurArea( LPCDXEXAREA * ppEx )
 static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet )
 {
    DBFAREAP pDbf = &pEx->cdxarea.dbfarea;
-   HB_BYTE  salt[ HB_CDXEX_HDR_SALT_LEN ];
+   HB_BYTE  saltSlot[ HB_CDXEX_HDR_SALT_LEN ];   /* always 10 B on disk */
    HB_BYTE  canary[ HB_CDXEX_HDR_CANARY_LEN ];
    HB_BYTE  bVer;
    HB_BYTE  b;
@@ -1958,11 +2721,21 @@ static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet )
       return HB_FALSE;
 
    if( bSet )
-      memcpy( salt, pEx->aSalt, HB_CDXEX_HDR_SALT_LEN );
+   {
+      if( pEx->bFmtVer == HB_CDXEX_HDR_FMT_VER_V2 )
+      {
+         /* fmt 0x02: 8-byte salt + 2-byte iter counter LE */
+         memcpy( saltSlot, pEx->aSalt, HB_CDXEX_HDR_SALT_LEN_V2 );
+         saltSlot[ 8 ] = ( HB_BYTE ) (   pEx->u16IterKib        & 0xFF );
+         saltSlot[ 9 ] = ( HB_BYTE ) ( ( pEx->u16IterKib >> 8 ) & 0xFF );
+      }
+      else
+         memcpy( saltSlot, pEx->aSalt, HB_CDXEX_HDR_SALT_LEN );
+   }
    else
-      memset( salt, 0, HB_CDXEX_HDR_SALT_LEN );
+      memset( saltSlot, 0, HB_CDXEX_HDR_SALT_LEN );
 
-   if( hb_fileWriteAt( pDbf->pDataFile, salt, HB_CDXEX_HDR_SALT_LEN,
+   if( hb_fileWriteAt( pDbf->pDataFile, saltSlot, HB_CDXEX_HDR_SALT_LEN,
                        ( HB_FOFFSET ) HB_CDXEX_HDR_SALT_OFS )
        != HB_CDXEX_HDR_SALT_LEN )
       return HB_FALSE;
@@ -1981,7 +2754,7 @@ static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet )
       return HB_FALSE;
 
    /* Format version byte (0x17) */
-   bVer = bSet ? ( HB_BYTE ) HB_CDXEX_HDR_FMT_VER : ( HB_BYTE ) 0x00;
+   bVer = bSet ? pEx->bFmtVer : ( HB_BYTE ) 0x00;
    if( hb_fileWriteAt( pDbf->pDataFile, &bVer, 1,
                        ( HB_FOFFSET ) HB_CDXEX_HDR_FMT_OFS ) != 1 )
       return HB_FALSE;
@@ -2008,8 +2781,8 @@ static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet )
     * do not drop our fields.  Accessing the struct as a raw byte buffer is
     * safe: it's exactly 32 bytes laid out to match the on-disk header. */
    pCached = ( HB_BYTE * ) &pDbf->dbfHeader;
-   memcpy( pCached + HB_CDXEX_HDR_SALT_OFS,   salt,   HB_CDXEX_HDR_SALT_LEN   );
-   memcpy( pCached + HB_CDXEX_HDR_CANARY_OFS, canary, HB_CDXEX_HDR_CANARY_LEN );
+   memcpy( pCached + HB_CDXEX_HDR_SALT_OFS,   saltSlot, HB_CDXEX_HDR_SALT_LEN );
+   memcpy( pCached + HB_CDXEX_HDR_CANARY_OFS, canary,   HB_CDXEX_HDR_CANARY_LEN );
    pCached[ HB_CDXEX_HDR_FMT_OFS ] = bVer;
    if( bSet )
       pCached[ HB_CDXEX_HDR_MARK_OFS ] |= HB_CDXEX_HDR_MARK_BIT;
@@ -2088,6 +2861,35 @@ HB_FUNC( CDXEX_ISTABLEENCRYPTED )
       }
    }
    hb_retl( bResult );
+}
+
+/*
+ * CDXEx_IsEncrypted( [cAlias] ) → .T. / .F.
+ *
+ * Returns .T. when the given work area (or the current one if no alias is
+ * supplied) was opened by DBFCDXEX with an active crypto key and the
+ * on-disk encryption marker set (fCryptoActive && fOnDiskEncrypted).
+ *
+ * Queries the in-memory runtime state — no disk read needed.
+ */
+HB_FUNC( CDXEX_ISENCRYPTED )
+{
+   AREAP       pArea;
+   LPCDXEXAREA pEx;
+
+   if( hb_parclen( 1 ) > 0 )
+   {
+      int iArea = 0;
+      hb_rddGetAliasNumber( hb_parc( 1 ), &iArea );
+      pArea = iArea > 0 ? ( AREAP ) hb_rddGetWorkAreaPointer( iArea ) : NULL;
+   }
+   else
+   {
+      pArea = ( AREAP ) hb_rddGetCurrentWorkAreaPointer();
+   }
+
+   pEx = ( LPCDXEXAREA ) pArea;
+   hb_retl( pEx != NULL && pEx->fCryptoActive && pEx->fOnDiskEncrypted );
 }
 
 /*
@@ -2377,18 +3179,46 @@ HB_FUNC( CDXEX_CHECK )
       HB_BYTE   aSalt[ HB_CDXEX_HDR_SALT_LEN ];
       HB_BYTE   aKey[ 32 ];
       HB_ULONGLONG ullSaltNonce = 0;
+      HB_BYTE   bFmtVer   = hdr[ HB_CDXEX_HDR_FMT_OFS ];
+      HB_SIZE   nSaltUsed = ( bFmtVer == HB_CDXEX_HDR_FMT_VER_V2 )
+                            ? HB_CDXEX_HDR_SALT_LEN_V2
+                            : HB_CDXEX_HDR_SALT_LEN;
+      HB_BOOL   fKdfOk = HB_FALSE;
       int       i;
+
+      memset( aSalt, 0, HB_CDXEX_HDR_SALT_LEN );
+      memcpy( aSalt, hdr + HB_CDXEX_HDR_SALT_OFS, nSaltUsed );
 
       if( ! szPass || ! *szPass )
          ERRMSG( "table is encrypted but no password given (level 2)" );
-      else if( s_cdxexAllZero( hdr + HB_CDXEX_HDR_SALT_OFS, HB_CDXEX_HDR_SALT_LEN ) )
+      else if( s_cdxexAllZero( hdr + HB_CDXEX_HDR_SALT_OFS, nSaltUsed ) )
          ERRMSG( "salt zone is all zero (table marked encrypted but unsigned)" );
-      else if( ! s_aesDerive( szPass, hdr + HB_CDXEX_HDR_SALT_OFS,
-                              HB_CDXEX_HDR_SALT_LEN, aKey ) )
-         ERRMSG( "key derivation failed (BCrypt unavailable)" );
       else
       {
-         memcpy( aSalt, hdr + HB_CDXEX_HDR_SALT_OFS, HB_CDXEX_HDR_SALT_LEN );
+         if( bFmtVer == HB_CDXEX_HDR_FMT_VER_V2 )
+         {
+            HB_U16 u16Iter = ( HB_U16 )
+               ( ( HB_U16 ) hdr[ HB_CDXEX_HDR_ITER_OFS     ] |
+                 ( ( HB_U16 ) hdr[ HB_CDXEX_HDR_ITER_OFS + 1 ] << 8 ) );
+            if( u16Iter == 0 )
+               ERRMSG( "fmt 0x02 iteration counter is zero" );
+            else
+               fKdfOk = s_aesDerivePBKDF2( szPass, aSalt, nSaltUsed,
+                                           ( HB_U32 ) u16Iter *
+                                           ( HB_U32 ) HB_CDXEX_PBKDF2_UNIT,
+                                           aKey );
+         }
+         else
+            fKdfOk = s_aesDerive( szPass, aSalt, nSaltUsed, aKey );
+      }
+
+      if( ! fKdfOk )
+      {
+         if( fOk )
+            ERRMSG( "key derivation failed (crypto primitive unavailable)" );
+      }
+      else
+      {
          for( i = 7; i >= 0; i-- )
             ullSaltNonce = ( ullSaltNonce << 8 ) | ( HB_ULONGLONG ) aSalt[ i ];
 
@@ -2664,7 +3494,13 @@ HB_FUNC( CDXEX_ENCRYPTTABLE )
       hb_retl( HB_FALSE );
       return;
    }
-   hb_cdxexGenRandom( pEx->aSalt, HB_CDXEX_HDR_SALT_LEN );
+   {
+      HB_SIZE nSaltBytes = ( pEx->bFmtVer == HB_CDXEX_HDR_FMT_VER_V2 )
+                           ? HB_CDXEX_HDR_SALT_LEN_V2
+                           : HB_CDXEX_HDR_SALT_LEN;
+      memset( pEx->aSalt, 0, HB_CDXEX_HDR_SALT_LEN );
+      hb_cdxexGenRandom( pEx->aSalt, nSaltBytes );
+   }
    if( ! hb_cdxexDeriveKey( pEx ) )
    {
       hb_errRT_BASE( EG_OPEN, 2005,
@@ -2817,7 +3653,7 @@ HB_FUNC( CDXEX_DECRYPTTABLE )
  * Returns a one-line summary of the current work area's encryption state.
  * Useful for debugging and diagnostics.
  */
-/* CDXEX_Version() -> "1.0"  (DBFCDXEX library version, HB_CDXEX_VERSION). */
+/* CDXEX_Version() -> "2.0"  (DBFCDXEX library version, HB_CDXEX_VERSION). */
 HB_FUNC( CDXEX_VERSION )
 {
    hb_retc_const( HB_CDXEX_VERSION );

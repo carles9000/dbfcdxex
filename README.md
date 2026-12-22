@@ -3,17 +3,14 @@
   RDD DbfCdxEx
 </h1>
 
+
+
 **DBFCDXEX** is a drop-in Harbour RDD (Replaceable Database Driver) that extends
 the standard **DBFCDX** driver with transparent, per-file AES-256 encryption of
 records, memo blocks and CDX index pages. Applications that use
 `USE ... VIA "DBFCDX"` can switch to `USE ... VIA "DBFCDXEX"` after calling
 `DbfcdxexSetup( cPassword )` once at startup — the data-access code itself is
 unchanged.
-
-See **Security model & limitations** below before shipping: the 1.0 release
-uses a lightweight KDF, is **not MT-safe**, and does not authenticate records
-(no HMAC per page). It protects data at rest against an attacker who only sees
-the files; it is not a replacement for transport encryption or an HSM.
 
 ---
 
@@ -29,47 +26,41 @@ Experience shows that the code of complex and specialized systems - internal asp
 
 
 
-## 🔧 Harbour API
+## 🔧 Basic code
 
 ```harbour
-// Setup password (call before USE or dbCreate)
-DbfcdxexSetup( "MyPassword" )
+#include "dbfcdxex.ch"
 
-// Open / create encrypted table
-USE myfile VIA "DBFCDXEX" SHARED
-USE myfile VIA "DBFCDXEX" EXCLUSIVE NEW PASSWORD "MyPsw@123"
+REQUEST DBFCDXEX
 
-// Convert existing tables
-CDXEX_EncryptTable()           // encrypt plain table in-place (EXCLUSIVE)
-CDXEX_DecryptTable()           // decrypt back to plain DBF (EXCLUSIVE)
+PROCEDURE Main()
 
-// Query / diagnostic
-CDXEX_IsTableEncrypted()       // .T. / .F. — reads on-disk marker
-CDXEX_IsOurSign()              // .T. if encrypted by DBFCDXEX (marker + salt)
-CDXEX_Check( cFile, nLevel )   // integrity check: level 1=structural, 2=crypto probe
-CDXEX_Info()                   // diagnostic string: engine, key state, record count
-CDXEX_Version()                // DBFCDXEX library version string (e.g. "1.0")
+   RDDSetDefault( "DBFCDXEX" )
+   
+   DbfcdxexSetup( "MyP@ssword123" ) // set with a general password
+   
+   USE customers SHARED NEW   // If the table is encrypted, it opens it.
+   USE sales SHARED NEW       // If the table is not encrypted, it opens it.
+   ...
+   
+   USE rols SHARED NEW PASSWORD "T#r4t@"  // Open with a diferent password   
+
+RETURN
 ```
 
-| Error code | Meaning |
-|---|---|
-| 2008 | Password argument invalid (empty, non-string, or >255 bytes) |
-| 2009 | Invalid password — canary stored in the DBF header did not decrypt to the expected value |
-| 2010 | PACK: requires EXCLUSIVE + read/write on encrypted table |
-| 2011 | COPY TO / APPEND FROM would leak plaintext |
-| 2012 | SORT TO would leak plaintext |
-| 2013 | Non-string memo value on encrypted table |
-| 2014 | Memo file I/O (`FIELDGET_FILE` / `FIELDPUT_FILE`) not supported on encrypted table |
-| 2015 | Raw record access (`getRec`) not supported on encrypted table |
-| 2016 | Interrupted PACK detected (`.pack.lock` sidecar present) — restore backup |
-| 2017 | Table is marked encrypted but no password is active (call `DbfcdxexSetup` first) |
-| 2018 | Index file is not encrypted or is incompatible — delete the `.cdx` and REINDEX, or re-encrypt the table |
 
----
+## 📖 Documentation
+
+| Title | Description |
+|-------|-------------|
+| [manual.md](docs/manual.md) | Full reference: public API, USE extensions, audit engine, KDF options and sample walk-through. |
+| [performance.md](docs/performance.md) | Plain DBFCDX vs DBFCDXEX benchmarks (open / read / seek / update / index) on Windows and Linux. |
+| [robustness-and-corruption.md](docs/robustness-and-corruption.md) | Failure-mode analysis: interrupted PACK, truncated headers, wrong password, canary checks and recovery procedures. |
+
 
 ## 🔒 Security model & limitations
 
-### What DBFCDXEX 1.0 protects
+### What DBFCDXEX 2.0 protects
 - **Confidentiality at rest.** Records, memo blocks and CDX pages are stored
   encrypted with AES-256-CTR. An attacker who only sees the `.dbf` / `.fpt` /
   `.cdx` files cannot recover field values, memo content or index keys.
@@ -90,10 +81,21 @@ attacker with a password cracker.
 
 ---
 
+## 📒 Audit (2.0)
+
+DBFCDXEX 2.0 adds an opt-in audit engine that emits an event for every
+relevant RDD write and (opt-in) read: **OPEN**, **APPEND**, **PUTVALUE**,
+**GETVALUE**, **DELETE**, **RECALL**, **ZAP**, **CLOSE**, **OPEN_DENIED**.
+Events carry the table path, record number, command, field, old/new
+values, user, machine and a free cargo item. Three sinks are available:
+**USER** (codeblock), **FILE** (TSV) and **DBF** (encrypted-capable
+table).
+
+
+---
+
 ## 🧪 Samples
 
-All samples are in `samples/`. Each one is self-contained.
-**Build & run:** `go sampleXX` (Windows, MSVC64), `go_mingw64 sampleXX` (Windows, mingw64) or `./go_gcc.sh sampleXX` (Linux/WSL). To pass arguments on Linux/WSL: `./go_gcc.sh sampleXX [args]`. On Windows, build with `go sampleXX` and then run the exe directly: `sampleXX [args]`.
 
 | Sample | What it demonstrates |
 |--------|----------------------|
@@ -113,8 +115,10 @@ All samples are in `samples/`. Each one is self-contained.
 | `sample15` | Multi-process concurrency battery: 6 scenarios of concurrent appends, RLOCK, password probe and CDX integrity |
 | `sample16` | Append-in-clear regression: `dbAppend()` writes encrypted even with hot lazy-decrypt cache (TBrowse context) |
 | `sample17` | RDD-level coverage: memo file I/O rejection, `Deleted()` after `dbGoTo`, `ZAP`/`PACK` preserve salt+marker |
+| `sample18` | `WITH AUDIT` real-world walkthrough: same employees table against the three sinks in succession |
 | `browse`   | Simple browse example on an encrypted table |
-| `rddtest`  | Full regression suite: 111 tests (106 cdxcl52 + 5 crypto-regression checks), 0 errors |
+| `rddtest`  | rddtest from Harbour |
+
 
 ### 🔔 rddtest in detail
 
@@ -143,10 +147,10 @@ What started as a simple experiment to see where AI is at has ended up blurring 
 
  We aren't writing the script anymore; we’re just proofreading it. We’ve become "fact-checkers" for someone else's miracles. As we shift from being hands-on craftsmen to just captains of the machine, the question sticks with you: if the execution isn’t ours anymore, what’s left of our authorship? The change isn't "coming", it's already changed who we are.
 
-## 📝 [One day's story...](https://httpd2.blogspot.com/2026/04/y-llego-el-dia-claude-code.html)
+## 📝 [One day's story, skynet is coming...](https://httpd2.blogspot.com/2026/04/y-llego-el-dia-claude-code.html)
 
 
 <h1 style="display: flex; align-items: center;">
   <img src="https://raw.githubusercontent.com/carles9000/carles9000.github.io/main/images/harbour.png" height="90" style="margin-right: 10px;">
-  Harbour Project, 2026 
+  &copy; Harbour Project, 2026 
 </h1>
