@@ -54,6 +54,15 @@ preprocessor clause that ties trigger registration to `USE`.
 - **README docs section** rewritten as a 3-entry table linking
   `manual.md`, `performance.md` and `robustness-and-corruption.md`.
 
+### Fixed (post-18 Dec)
+- **`CDXEx_IsEncrypted` AREAP validation.** The function cast the
+  current work area to `LPCDXEXAREA` unconditionally before reading
+  `fCryptoActive` / `fOnDiskEncrypted`. On a plain DBFCDX area (or
+  any non-DBFCDXEX area) those offsets point into unrelated memory,
+  yielding undefined results. Now checks `pArea->rddID ==
+  s_cdxexRddId` before the cast and returns `.F.` for any
+  non-DBFCDXEX area.
+
 ### Added
 - **Audit engine.** `CDXEx_InitAudit` selects the sink; `CDXEx_Audit`
   registers per-table triggers with an optional filter codeblock and

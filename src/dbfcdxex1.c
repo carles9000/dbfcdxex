@@ -2888,8 +2888,13 @@ HB_FUNC( CDXEX_ISENCRYPTED )
       pArea = ( AREAP ) hb_rddGetCurrentWorkAreaPointer();
    }
 
-   pEx = ( LPCDXEXAREA ) pArea;
-   hb_retl( pEx != NULL && pEx->fCryptoActive && pEx->fOnDiskEncrypted );
+   if( pArea != NULL && pArea->rddID == s_cdxexRddId )
+   {
+      pEx = ( LPCDXEXAREA ) pArea;
+      hb_retl( pEx->fCryptoActive && pEx->fOnDiskEncrypted );
+   }
+   else
+      hb_retl( HB_FALSE );
 }
 
 /*
