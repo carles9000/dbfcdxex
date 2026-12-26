@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample17.prg
   Author.....: Charly 9000
   Created....: 2026-12-10
@@ -79,7 +79,7 @@ STATIC PROCEDURE buildTable()
       hb_FileDelete( hb_FNameExtSet( DB_TBL, ".fpt" ) )
    ENDIF
 
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    dbCreate( DB_TBL, aStruct(), "DBFCDXEX", .T., "e17" )
    e17->( dbAppend() ) ; e17->ID := 1 ; e17->NAME := "Alice"   ; e17->DEL := .F. ; e17->MM := "memo-1"
    e17->( dbAppend() ) ; e17->ID := 2 ; e17->NAME := "Bob"     ; e17->DEL := .F. ; e17->MM := "memo-2"
@@ -117,7 +117,7 @@ RETURN
    encrypted memo field (error BASE/2014). */
 STATIC PROCEDURE ScenarioMemoFileIO()
    buildTable()
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_TBL ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS s17a
    s17a->( dbGoTo( 1 ) )
 
@@ -139,7 +139,7 @@ STATIC PROCEDURE ScenarioDeletedFreshGoTo()
    LOCAL lRec3, lRec1
 
    buildTable()
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_TBL ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS s17b
 
    s17b->( dbGoTo( 3 ) )
@@ -163,7 +163,7 @@ STATIC PROCEDURE ScenarioZapPreservesMarker()
    LOCAL lReopenOk, lRejectBad, nRecs
 
    buildTable()
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_TBL ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS s17c
    s17c->( __dbZap() )
    nRecs := s17c->( RecCount() )
@@ -174,7 +174,7 @@ STATIC PROCEDURE ScenarioZapPreservesMarker()
    s17c->( dbCloseArea() )
 
    /* Reopen with correct password: must succeed */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    lReopenOk := ! raises( {|| dbUseArea( .T., "DBFCDXEX", DB_TBL, "r1", .F. ) } )
    IF Select( "r1" ) > 0
       r1->( dbCloseArea() )
@@ -184,7 +184,7 @@ STATIC PROCEDURE ScenarioZapPreservesMarker()
       key sanity probe in hb_cdxexOpen must raise 2009.  If ZAP had
       wiped salt+marker, the file would look "unencrypted" and the
       wrong password would be silently accepted. */
-   DbfcdxexSetup( "wrong-password-xxx" )
+   CDXEx_Setup( "wrong-password-xxx" )
    lRejectBad := raises( {|| dbUseArea( .T., "DBFCDXEX", DB_TBL, "r2", .F. ) } )
    IF Select( "r2" ) > 0
       r2->( dbCloseArea() )
@@ -215,7 +215,7 @@ STATIC PROCEDURE ScenarioPackEncrypted()
       hb_FileDelete( hb_FNameExtSet( DB_TBL, ".fpt" ) )
    ENDIF
 
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    dbCreate( DB_TBL, aStruct(), "DBFCDXEX", .T., "p17" )
    FOR i := 1 TO 20
       p17->( dbAppend() )
@@ -261,7 +261,7 @@ STATIC PROCEDURE ScenarioPackEncrypted()
    ENDIF
 
    /* Reopen with correct password: must read 15 encrypted records */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_TBL ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS p17b
    lReadOk := lReadOk .AND. ( p17b->( RecCount() ) == 15 )
    p17b->( dbGoTop() )

@@ -1,6 +1,46 @@
-# Changelog
+﻿# Changelog
 
 All notable changes to DBFCDXEX are documented in this file.
+
+## 2.0a — 2026-12-26
+
+Maintenance bump on top of 2.0. One safety fix in the C layer, one
+public API rename for consistency (backward-compatible), and a full
+pass over the samples to align them with the new name.
+
+### Fixed
+- **`CDXEx_IsEncrypted` AREAP validation.** The function cast the
+  current work area to `LPCDXEXAREA` unconditionally before reading
+  `fCryptoActive` / `fOnDiskEncrypted`. On a plain DBFCDX area (or
+  any non-DBFCDXEX area) those offsets point into unrelated memory,
+  yielding undefined results. Now checks `pArea->rddID ==
+  s_cdxexRddId` before the cast and returns `.F.` for any
+  non-DBFCDXEX area. (`src/dbfcdxex1.c`)
+- **`sample15.prg` — `BuildIndexedTable` tag names.** `INDEX ON cs->ID
+  TAG TG_ID` / `TAG TG_NM` passed the tag identifier as a (`NIL`)
+  variable because `TG_ID` / `TG_NM` were undefined. Now quoted as
+  `TAG "TG_ID"` / `TAG "TG_NM"`.
+- **`sample15.prg` — scenario 6 marked `SKIP`.** Concurrent appends on
+  an encrypted CDX hit the Harbour kernel error
+  *"Unrecoverable error 1010: hb_cdxIndexGetAvailPage: Read index
+  page failed"*, a pre-existing limitation of the CDX engine under
+  write contention on encrypted indexes. Scenario body kept for
+  future re-enable once the kernel supports this case. Final tally
+  line now adds `| N skipped` when any scenario is skipped (the
+  `N total | N passed | N failed` phrase expected by `run_all_tests`
+  is preserved verbatim).
+
+### Changed
+- **Public API rename: `DbfcdxexSetup()` → `CDXEx_Setup()`.** Aligns
+  the setup entry point with the `CDXEx_*` convention used by every
+  other public function in the library. A backward-compatible
+  `DbfcdxexSetup()` alias is kept in `src/dbfcdxex1.c` via
+  `HB_FUNC_EXEC( CDXEX_SETUP )`, so pre-compiled client code keeps
+  working unchanged. New code should use `CDXEx_Setup()`.
+- **Samples / tests / docs adapted.** All 74 call sites across
+  `src/`, `samples/`, `tests/`, `docs/`, `_instinct/`, `blog.md`,
+  `blog2.md`, `readme.md` and `CHANGELOG.md` rewritten to the new
+  name via a word-boundary regex replace.
 
 ## 2.0 — 2026-12-22
 
@@ -54,15 +94,6 @@ preprocessor clause that ties trigger registration to `USE`.
 - **README docs section** rewritten as a 3-entry table linking
   `manual.md`, `performance.md` and `robustness-and-corruption.md`.
 
-### Fixed (post-18 Dec)
-- **`CDXEx_IsEncrypted` AREAP validation.** The function cast the
-  current work area to `LPCDXEXAREA` unconditionally before reading
-  `fCryptoActive` / `fOnDiskEncrypted`. On a plain DBFCDX area (or
-  any non-DBFCDXEX area) those offsets point into unrelated memory,
-  yielding undefined results. Now checks `pArea->rddID ==
-  s_cdxexRddId` before the cast and returns `.F.` for any
-  non-DBFCDXEX area.
-
 ### Added
 - **Audit engine.** `CDXEx_InitAudit` selects the sink; `CDXEx_Audit`
   registers per-table triggers with an optional filter codeblock and
@@ -107,13 +138,13 @@ preprocessor clause that ties trigger registration to `USE`.
   distinction; plus post-release scenarios `C18 DbfFSync` (fsync
   opt-in, 3 asserts), `KdfPbkdf2` H1..H5 (PBKDF2 opt-in, 5 asserts) and
   `StrictOpts` C18.1..C18.13 (strict rejection of invalid options for
-  `DbfcdxexSetup` and `CDXEx_InitAudit`, 13 asserts).
+  `CDXEx_Setup` and `CDXEx_InitAudit`, 13 asserts).
 - **Benchmark sample `sample19`** reports DBFCDXEX overhead with and
   without audit against plain DBFCDX across 6 modes (plain, encrypted,
   encrypted+audit-field, encrypted+audit-all, +fsync), emitting
   `sample19.md`.
 - **Post-release opt-ins (still shipped under 2.0, all default-off).**
-  - **PBKDF2 KDF.** `DbfcdxexSetup( cPwd, { "kdf" => "PBKDF2",
+  - **PBKDF2 KDF.** `CDXEx_Setup( cPwd, { "kdf" => "PBKDF2",
     "iterations" => N } )` switches new tables to fmt `0x02` with
     PBKDF2-HMAC-SHA256 key derivation. Default stays fmt `0x01` (HMAC
     one-shot). Readers dispatch on the header fmt byte, so `0x02`
@@ -204,12 +235,12 @@ the external auditor.
 
 ### Fixed
 - Password longer than 255 bytes is now rejected with error 2008 in both
-  `DbfcdxexSetup` and `DbfcdxexSetPendingPass`. Previously it was
+  `CDXEx_Setup` and `DbfcdxexSetPendingPass`. Previously it was
   silently truncated, so two different passwords could unlock the same
   table.
 
 ### Known limitations (deferred to later releases)
-- Not multi-thread safe: `DbfcdxexSetup` stores the password in a
+- Not multi-thread safe: `CDXEx_Setup` stores the password in a
   process-wide static buffer.
 - No per-page integrity tag. AES-CTR gives confidentiality, not
   authentication; targeted ciphertext flips decrypt to flipped

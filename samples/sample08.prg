@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample08.prg
   Author.....: Charly 9000
   Created....: 2026-12-08
@@ -116,7 +116,7 @@ PROCEDURE Main()
 
    /* Step 3: encrypt the copy in-place via DBFCDXEX ---------------- */
    OutStd( hb_eol() + "Step 3: encrypting " + DB_ENC + " with aes256..." + hb_eol() )
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_ENC ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS enc
    CDXEX_EncryptTable()
    OutStd( "  " + CDXEX_Info() + hb_eol() )
@@ -147,7 +147,7 @@ PROCEDURE Main()
 
    /* Step 5: read back encrypted to prove integrity --------------- */
    OutStd( hb_eol() + "Step 5: reading back encrypted table..." + hb_eol() )
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_ENC ) VIA "DBFCDXEX" SHARED NEW ALIAS enc
    enc->( dbGoTo( 50 ) )
    OutStd( "  record 50: ID=" + hb_NToS( enc->ID ) + ;

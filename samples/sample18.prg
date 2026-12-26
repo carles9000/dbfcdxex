@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample18.prg
   Author.....: Charly 9000
   Created....: 2026-12-20
@@ -84,7 +84,7 @@ STATIC PROCEDURE buildEmployees( cTable )
       { 2, "Jordi Puig",       "Engineer",  65000, hb_SToD( "20210601" ) }, ;
       { 3, "Anna Bosch",       "Intern",    22000, hb_SToD( "20260901" ) } }
 
-   DbfcdxexSetup( DATA_PASS )
+   CDXEx_Setup( DATA_PASS )
    dbCreate( cTable, employeeStruct(), "DBFCDXEX" )
    USE ( cTable ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS SEED
    CDXEX_EncryptTable()
@@ -96,7 +96,7 @@ STATIC PROCEDURE buildEmployees( cTable )
                         FieldPut( 5, r[ 5 ] ) } )
    dbCommit()
    dbCloseArea()
-   DbfcdxexSetup()
+   CDXEx_Setup()
 RETURN
 
 /* Exercise: open, append one, replace salary twice, replace role,
@@ -148,12 +148,12 @@ STATIC PROCEDURE sceneDbfSink( cTable )
    CDXEx_Audit( cTable, NIL )
    CDXEx_InitAudit( .F. )
 
-   DbfcdxexSetup( AUDIT_PASS )
+   CDXEx_Setup( AUDIT_PASS )
    USE ( cAudit ) VIA "DBFCDXEX" SHARED NEW ALIAS ACHK
    nAuditRows := RecCount()
    nPutValue  := countAuditCmd( "PUTVALUE" )
    dbCloseArea()
-   DbfcdxexSetup()
+   CDXEx_Setup()
 
    sectionFoot( "employees after: " + hb_NToS( nAfter ) + ;
                 " rows; audit.dbf rows: " + hb_NToS( nAuditRows ) + ;
@@ -317,13 +317,13 @@ RETURN s
 /* ------- browser over the encrypted audit.dbf --------------- */
 
 STATIC PROCEDURE browseAudit( cAudit )
-   DbfcdxexSetup( AUDIT_PASS )
+   CDXEx_Setup( AUDIT_PASS )
    USE ( cAudit ) VIA "DBFCDXEX" SHARED NEW ALIAS AUDIT
    SET( _SET_CANCEL, .F. )
    cls
    Browse()
    dbCloseArea()
-   DbfcdxexSetup()
+   CDXEx_Setup()
 RETURN
 
 /* ------- entry point --------------------------------------- */

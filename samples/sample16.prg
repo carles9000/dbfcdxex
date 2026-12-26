@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample16.prg
   Author.....: Charly 9000
   Created....: 2026-12-10
@@ -66,7 +66,7 @@ STATIC PROCEDURE BuildTable()
    NEXT
    dbCommit()
    tmp->( dbCloseArea() )
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_TBL ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS enc
    CDXEX_EncryptTable()
    enc->( dbCloseArea() )
@@ -111,7 +111,7 @@ STATIC PROCEDURE ScenarioShared()
 
    BuildTable()
 
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_TBL ) VIA "DBFCDXEX" SHARED NEW ALIAS p16
 
    /* Simulate TBrowse forceStable: skip all records reading all fields.
@@ -141,7 +141,7 @@ STATIC PROCEDURE ScenarioExclusive()
 
    BuildTable()
 
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_TBL ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS p16x
 
    GO TOP
@@ -172,7 +172,7 @@ STATIC PROCEDURE ScenarioPendingFieldput()
 
    BuildTable()
 
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_TBL ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS p16p
 
    dbAppend()

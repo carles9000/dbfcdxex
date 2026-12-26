@@ -1,4 +1,4 @@
-# DBFCDXEX Samples
+﻿# DBFCDXEX Samples
 
 Developer-facing samples that teach how to use the RDD.
 Internal benchmarks, acceptance tests and probes (`test_audit`,
@@ -73,7 +73,7 @@ Shows what the diagnostic functions return across three states:
 
 | ADS | DBFCDXEX |
 |---|---|
-| `AdsSetPassword("pwd")` | `DbfcdxexSetup("pwd")` |
+| `AdsSetPassword("pwd")` | `CDXEx_Setup("pwd")` |
 | `USE file VIA "ADS"` | `USE file VIA "DBFCDXEX"` |
 | `AdsIsTableEncrypted()` | `CDXEX_IsTableEncrypted()` |
 | `AdsEncryptTable()` | `CDXEX_EncryptTable()` |

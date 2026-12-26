@@ -1,4 +1,4 @@
-# DBFCDXEX - Manual
+﻿# DBFCDXEX - Manual
 
 Verified against DBFCDXEX 2.0 (`CDXEX_Version() == "2.0"`). Includes
 the `flush_every` throughput opt-in and the inline `OLD`/`NEW`/`CARGO`
@@ -36,8 +36,8 @@ The ten calls that cover 90% of usage:
 
 | Call                                                | Purpose                            |
 |-----------------------------------------------------|------------------------------------|
-| `DbfcdxexSetup( cPwd )`                             | Global password for the process    |
-| `DbfcdxexSetup( cPwd, { "kdf" => "PBKDF2", "iterations" => N } )` | Opt-in PBKDF2 KDF (fmt 0x02) |
+| `CDXEx_Setup( cPwd )`                             | Global password for the process    |
+| `CDXEx_Setup( cPwd, { "kdf" => "PBKDF2", "iterations" => N } )` | Opt-in PBKDF2 KDF (fmt 0x02) |
 | `USE t VIA "DBFCDXEX" PASSWORD cPwd`                | Open with per-table password       |
 | `CDXEx_InitAudit( "DBF", cPath )`                   | Start DBF sink                     |
 | `CDXEx_InitAudit( "DBF", cPath, { "fsync" => .T. } )` | DBF sink with hard commit        |
@@ -65,7 +65,7 @@ PROCEDURE Main()
    USE clients SHARED NEW
 
    // Encrypted table using the global password
-   DbfcdxexSetup( "MyLongAndSecurePassword" )
+   CDXEx_Setup( "MyLongAndSecurePassword" )
    USE salaries SHARED NEW
 
 RETURN
@@ -84,7 +84,7 @@ RETURN
 | 2014 | Memo file I/O (`FIELDGET_FILE` / `FIELDPUT_FILE`) not supported on encrypted table |
 | 2015 | Raw record access (`getRec`) not supported on encrypted table |
 | 2016 | Interrupted PACK detected (`.pack.lock` sidecar present) — restore backup |
-| 2017 | Table is marked encrypted but no password is active (call `DbfcdxexSetup` first) |
+| 2017 | Table is marked encrypted but no password is active (call `CDXEx_Setup` first) |
 | 2018 | Index file is not encrypted or is incompatible — delete the `.cdx` and REINDEX, or re-encrypt the table |
 | 2031 | Audit schema mismatch — existing `audit.dbf` has wrong column layout |
 
@@ -93,7 +93,7 @@ RETURN
 ### One password for the whole application
 
 ```harbour
-DbfcdxexSetup( "MyLongAndSecurePassword" )
+CDXEx_Setup( "MyLongAndSecurePassword" )
 USE salaries SHARED NEW
 USE payroll  SHARED NEW
 ```
@@ -111,7 +111,7 @@ The `PASSWORD` clause applies only to that single open.
 ### Creating an encrypted table
 
 ```harbour
-DbfcdxexSetup( "MyLongAndSecurePassword" )
+CDXEx_Setup( "MyLongAndSecurePassword" )
 
 dbCreate( "salaries", { ;
    { "ID",     "N",  6, 0 }, ;
@@ -188,9 +188,9 @@ CDXEx_InitAudit()        // resume without re-registering
 
 | Function | What it does |
 |----------|-------------|
-| `DbfcdxexSetup( cPassword )` | Sets the global password for opening/creating encrypted tables. |
-| `DbfcdxexSetup( cPassword, hOpts )` | Same, with KDF opt-in: `{ "kdf" => "PBKDF2", "iterations" => N }`. |
-| `DbfcdxexSetup()` | Clears the active global password and KDF opt-in. |
+| `CDXEx_Setup( cPassword )` | Sets the global password for opening/creating encrypted tables. |
+| `CDXEx_Setup( cPassword, hOpts )` | Same, with KDF opt-in: `{ "kdf" => "PBKDF2", "iterations" => N }`. |
+| `CDXEx_Setup()` | Clears the active global password and KDF opt-in. |
 | `USE table ... PASSWORD cPassword` | Opens a table with a one-off password for that open only. |
 | `CDXEX_EncryptTable()` | Encrypts the currently open (EXCLUSIVE) table in place. |
 | `CDXEX_DecryptTable()` | Decrypts the currently open (EXCLUSIVE) table in place. |
@@ -252,7 +252,7 @@ PROCEDURE Main()
    RDDSetDefault( "DBFCDXEX" )
 
    // Global password for encrypted tables
-   DbfcdxexSetup( GetAppPassword() )
+   CDXEx_Setup( GetAppPassword() )
 
    // Audit: dedicated table, encrypted, monthly rotation
    CDXEx_InitAudit( "DBF", "data\audit.dbf", ;
@@ -299,7 +299,7 @@ Recommended: queryable with standard DBF tools and optionally encrypted
 with DBFCDXEX.
 
 Password precedence: **explicit `hOpts["password"]`** > global
-`DbfcdxexSetup` password > plaintext.
+`CDXEx_Setup` password > plaintext.
 
 **Important:** the audit table stores real, unmasked values. It is as
 sensitive as the most sensitive table it audits. If you audit salaries,
@@ -332,7 +332,7 @@ attacker has the `.dbf` file. For higher-cost derivation at open time,
 opt in to PBKDF2 (format `0x02`):
 
 ```harbour
-DbfcdxexSetup( GetAppPassword(), ;
+CDXEx_Setup( GetAppPassword(), ;
    { "kdf" => "PBKDF2", "iterations" => 200000 } )
 ```
 
@@ -346,7 +346,7 @@ DbfcdxexSetup( GetAppPassword(), ;
   entropy is NIST-OK for PBKDF2.
 - **Readers.** The format byte at 0x17 drives dispatch. A fmt `0x02`
   file opens correctly even if the process did not opt in, as long as
-  `DbfcdxexSetup` (or `USE ... PASSWORD`) supplies the right password.
+  `CDXEx_Setup` (or `USE ... PASSWORD`) supplies the right password.
   Conversely, legacy `0x01` files keep opening with the HMAC path
   regardless of the opt-in — the opt-in only affects `dbCreate` and
   `CDXEX_EncryptTable`.
@@ -984,7 +984,7 @@ PROCEDURE Main()
    LOCAL cTerm := GetTerminalId()
 
    RDDSetDefault( "DBFCDXEX" )
-   DbfcdxexSetup( GetAppPassword() )
+   CDXEx_Setup( GetAppPassword() )
 
    // Sink: one table for everything, encrypted, monthly rotation
    CDXEx_InitAudit( "DBF", "data\audit.dbf", ;

@@ -35,7 +35,7 @@ STATIC PROCEDURE EnsureEncrypted()
       USE
    ENDIF
    IF ! CDXEX_IsTableEncrypted( DB_FILE )
-      DbfcdxexSetup( DB_PASS )
+      CDXEx_Setup( DB_PASS )
       USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
       CDXEX_EncryptTable()
       USE
@@ -49,13 +49,13 @@ PROCEDURE Main()
    EnsureEncrypted()
 
    /* Step 1: rebuild CDX (EncryptTable removes it) */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    INDEX ON FIELDGET( 2 ) TO ( DB_CDX )
    USE
 
    /* Step 2: open shared and read all records */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" SHARED NEW
    SET ORDER TO 1
 
@@ -69,7 +69,7 @@ PROCEDURE Main()
    USE
 
    /* Step 3: append a record and verify via SEEK */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    SET ORDER TO 1
    dbAppend()

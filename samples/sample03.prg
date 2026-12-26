@@ -33,7 +33,7 @@ STATIC PROCEDURE EnsureEncrypted()
       USE
    ENDIF
    IF ! CDXEX_IsTableEncrypted( DB_FILE )
-      DbfcdxexSetup( DB_PASS )
+      CDXEx_Setup( DB_PASS )
       USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
       CDXEX_EncryptTable()
       USE
@@ -49,7 +49,7 @@ PROCEDURE Main()
    ? "IsEncrypted (before):", CDXEX_IsTableEncrypted( DB_FILE )
 
    /* Step 1 + 2: open via DBFCDXEX and decrypt */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
 
    ? "Info (before decrypt):", CDXEX_Info()

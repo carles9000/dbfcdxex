@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample12.prg
   Author.....: Charly 9000
   Created....: 2026-12-08
@@ -74,7 +74,7 @@ RETURN
 
 STATIC PROCEDURE buildEncryptedDB()
    /* side-effect: creates DB_FILE encrypted with 3 records + one memo */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    dbCreate( DB_FILE, aStruct(), "DBFCDXEX", .T., "t_p4" )
    t_p4->( dbAppend() ) ; t_p4->ID := 1 ; t_p4->NM := "Uno"  ; t_p4->MM := "memo-uno"
    t_p4->( dbAppend() ) ; t_p4->ID := 2 ; t_p4->NM := "Dos"  ; t_p4->MM := "memo-dos"
@@ -94,12 +94,12 @@ PROCEDURE Main()
       count preserved (no deletions in buildEncryptedDB), table still
       readable after close+reopen with the same password. --------- */
    buildEncryptedDB()
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    check( "PACK on encrypted table succeeds (Sprint 2)", ;
           ! raises( {|| __dbPack() } ) .AND. RecCount() == 3 )
    USE
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    dbGoTo( 2 )
    check( "PACK leaves data readable (rec 2 NM='Dos')", ;
@@ -107,13 +107,13 @@ PROCEDURE Main()
    USE
    cleanup()
 
-   /* ---------- Test 2: DbfcdxexSetup with empty password --------- */
-   check( "DbfcdxexSetup empty password raises", ;
-          raises( {|| DbfcdxexSetup( "" ) } ) )
+   /* ---------- Test 2: CDXEx_Setup with empty password --------- */
+   check( "CDXEx_Setup empty password raises", ;
+          raises( {|| CDXEx_Setup( "" ) } ) )
 
    /* ---------- Test 3: COPY TO plain destination ----------------- */
    buildEncryptedDB()
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    check( "COPY TO plain target raises", ;
           raises( {|| __dbCopy( DB_PLAIN, , , , , , , "DBFCDX" ) } ) )
@@ -122,7 +122,7 @@ PROCEDURE Main()
 
    /* ---------- Test 4: REPLACE memo with array -------------------- */
    buildEncryptedDB()
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    t_p4->( dbGoTop() )
    check( "REPLACE memo with array raises", ;
@@ -132,13 +132,13 @@ PROCEDURE Main()
 
    /* ---------- Test 5: COPY TO encrypted-to-encrypted roundtrip --- */
    buildEncryptedDB()
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS src
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    __dbCopy( DB_COPY, , , , , , , "DBFCDXEX" )
    src->( dbCloseArea() )
 
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_COPY ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS cp
    check( "COPY TO encrypted dest is readable (3 records roundtrip)", ;
           cp->( RecCount() ) == 3 .AND. ;
@@ -151,7 +151,7 @@ PROCEDURE Main()
    /* Create a table keyed with DB_PASS2 while the general password is
     * DB_PASS.  Reopen using the USE ... PASSWORD clause and confirm the
     * record is readable.                                               */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    DbfcdxexSetPendingPass( DB_PASS2 )
    dbCreate( DB_FILE, aStruct(), "DBFCDXEX", .T., "t_p4" )
    t_p4->( dbAppend() ) ; t_p4->ID := 7 ; t_p4->NM := "Seven"
@@ -169,7 +169,7 @@ PROCEDURE Main()
     * The deletion-flag sanity check in hb_cdxexOpen must reject the key
     * and raise "Invalid password" instead of opening with garbled data.*/
    buildEncryptedDB()
-   DbfcdxexSetup( DB_PASS2 )
+   CDXEx_Setup( DB_PASS2 )
    check( "USE with wrong password raises Invalid password", ;
           raises( {|| dbUseArea( .T., "DBFCDXEX", DB_FILE, "bad", .T. ) } ) )
    IF Select( "bad" ) > 0

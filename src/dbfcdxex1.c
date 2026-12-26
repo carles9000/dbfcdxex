@@ -1,4 +1,4 @@
-/*
+﻿/*
  * DBFCDXEX RDD - DBFCDX with pluggable encryption/decryption
  *
  * Copyright 2026 Carles Aubia <carles9000@gmail.com> 
@@ -21,7 +21,7 @@
  *       Canary enables exact password verification (Fase 0 fix for A-5).
  *
  * Usage (Harbour):
- *   DbfcdxexSetup( 'mypassword' )
+ *   CDXEx_Setup( 'mypassword' )
  *   USE myfile VIA 'DBFCDXEX'
  *
  * This program is free software; you can redistribute it and/or modify
@@ -155,7 +155,7 @@ typedef struct _CDXEXAREA
  *     - KDF: one-pass HMAC-SHA256(password, salt) -> 32-byte AES-256 key.
  *       Fast, weak against offline brute force; relies on password entropy.
  *     - Salt: 10 bytes at 0x0C..0x15.
- *   0x02 (DBFCDXEX 2.1, opt-in via DbfcdxexSetup hOpts)
+ *   0x02 (DBFCDXEX 2.1, opt-in via CDXEx_Setup hOpts)
  *     - KDF: PBKDF2-HMAC-SHA256 with configurable iteration count.
  *     - Salt: 8 bytes at 0x0C..0x13 (64 bits of entropy, NIST-OK).
  *     - Iter: uint16 LE at 0x14..0x15, in units of 1024 (range
@@ -164,7 +164,7 @@ typedef struct _CDXEXAREA
  *   Cipher is AES-256-CTR for both versions; only the KDF differs.
  *   Readers dispatch on the version byte.  Any other value is rejected at
  *   open via canary mismatch.                                              */
-#define HB_CDXEX_VERSION        "2.0"
+#define HB_CDXEX_VERSION        "2.0a"
 
 #define HB_CDXEX_HDR_SALT_OFS       0x0C
 #define HB_CDXEX_HDR_SALT_LEN       10        /* fmt 0x01 salt span       */
@@ -347,7 +347,7 @@ static HB_BOOL s_aesDerive( const char * szPassword,
 }
 
 /* PBKDF2-HMAC-SHA256(password, salt, iter) -> 32-byte AES key (fmt 0x02).
- * Opt-in via DbfcdxexSetup hOpts.  iter is the raw PBKDF2 iteration count
+ * Opt-in via CDXEx_Setup hOpts.  iter is the raw PBKDF2 iteration count
  * (not the KiB-encoded form).                                              */
 static HB_BOOL s_aesDerivePBKDF2( const char * szPassword,
                                   const HB_BYTE * aSalt, HB_SIZE nSaltLen,
@@ -662,7 +662,7 @@ static void hb_cdxexEnsureDecrypted( LPCDXEXAREA pEx )
    PART 5 - Password resolution
 
    Two layers:
-     - s_szGeneralPass: application-wide password set by DbfcdxexSetup(cPass).
+     - s_szGeneralPass: application-wide password set by CDXEx_Setup(cPass).
        Sticky: survives across USE/CREATE calls until explicitly cleared.
      - s_szPendingPass: one-shot override armed by DbfcdxexSetPendingPass(),
        invoked by the "USE ... PASSWORD <pw>" #command for per-table keys.
@@ -676,9 +676,9 @@ static char   s_szGeneralPass[ 256 ] = "";
 static char   s_szPendingPass[ 256 ] = "";
 
 /* Global KDF opt-in state (fmt 0x02).  Default is fmt 0x01 (HMAC one-shot).
- * Set via DbfcdxexSetup( cPass, { "kdf" => "PBKDF2", "iterations" => N } ).
+ * Set via CDXEx_Setup( cPass, { "kdf" => "PBKDF2", "iterations" => N } ).
  * Inherited by both General and Pending password paths at activation time.
- * Resetting the general password (DbfcdxexSetup() with no args) also
+ * Resetting the general password (CDXEx_Setup() with no args) also
  * reverts to fmt 0x01.                                                     */
 static HB_BYTE s_bGeneralFmt       = HB_CDXEX_HDR_FMT_VER;
 static HB_U16  s_u16GeneralIterKib = 0;
@@ -1338,7 +1338,7 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
       {
          hb_errRT_BASE( EG_OPEN, 2017,
             "Password required: table is encrypted but no DBFCDXEX "
-            "password is active (call DbfcdxexSetup or USE ... PASSWORD)",
+            "password is active (call CDXEx_Setup or USE ... PASSWORD)",
             "DBFCDXEX_OPEN", 0 );
          hb_cdxexAuditOpenDenied( pOpenInfo, 2017 );
          return HB_FAILURE;
@@ -1868,7 +1868,7 @@ static HB_BOOL hb_cdxexDstIsEncrypted( AREAP pDstArea )
 
 /* trans: block COPY TO / APPEND FROM from writing an encrypted table to a
  * plain destination.  The caller must explicitly open/create the dest via
- * DBFCDXEX + DbfcdxexSetup to get an encrypted copy.
+ * DBFCDXEX + CDXEx_Setup to get an encrypted copy.
  *
  * Also strip DBTF_PUTREC from the transfer flags when either side is
  * encrypted.  The DBF fast-path sets DBTF_PUTREC on same-RDD no-memo
@@ -1891,7 +1891,7 @@ static HB_ERRCODE hb_cdxexTrans( AREAP pArea, LPDBTRANSINFO pTransInfo )
    {
       hb_errRT_BASE( EG_UNSUPPORTED, 2011,
          "COPY TO / APPEND FROM would write encrypted data in clear; "
-         "open the destination via DBFCDXEX and call DbfcdxexSetup first",
+         "open the destination via DBFCDXEX and call CDXEx_Setup first",
          "DBFCDXEX_TRANS", 0 );
       return HB_FAILURE;
    }
@@ -1911,7 +1911,7 @@ static HB_ERRCODE hb_cdxexTransRec( AREAP pArea, LPDBTRANSINFO pTransInfo )
    {
       hb_errRT_BASE( EG_UNSUPPORTED, 2011,
          "COPY TO / APPEND FROM would write encrypted data in clear; "
-         "open the destination via DBFCDXEX and call DbfcdxexSetup first",
+         "open the destination via DBFCDXEX and call CDXEx_Setup first",
          "DBFCDXEX_TRANSREC", 0 );
       return HB_FAILURE;
    }
@@ -2108,7 +2108,7 @@ static HB_ERRCODE hb_cdxexSort( AREAP pArea, LPDBSORTINFO pSortInfo )
    {
       hb_errRT_BASE( EG_UNSUPPORTED, 2012,
          "SORT TO would write encrypted data in clear; open the "
-         "destination via DBFCDXEX and call DbfcdxexSetup first",
+         "destination via DBFCDXEX and call CDXEx_Setup first",
          "DBFCDXEX_SORT", 0 );
       return HB_FAILURE;
    }
@@ -2388,7 +2388,7 @@ HB_CALL_ON_STARTUP_END( _hb_dbfcdxex_rdd_init_ )
    ====================================================================== */
 
 /*
- * DbfcdxexSetup( cPassword [, hOpts] ) -> NIL
+ * CDXEx_Setup( cPassword [, hOpts] ) -> NIL
  *
  * Sets the application-wide "general" password used by subsequent USE /
  * dbCreate calls on DBFCDXEX areas that do not carry an explicit
@@ -2404,7 +2404,7 @@ HB_CALL_ON_STARTUP_END( _hb_dbfcdxex_rdd_init_ )
  * Raises EG_ARG (subcode 2008) if called with an empty / non-string
  * password or invalid opts.  Call with no args to clear both the general
  * password and the KDF opt-in (reverts to fmt 0x01 default).              */
-HB_FUNC( DBFCDXEXSETUP )
+HB_FUNC( CDXEX_SETUP )
 {
    if( hb_pcount() == 0 )
    {
@@ -2425,7 +2425,7 @@ HB_FUNC( DBFCDXEXSETUP )
       {
          hb_errRT_BASE( EG_ARG, 2008,
             "Password is required and must be non-empty",
-            "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+            "CDXEx_Setup", HB_ERR_ARGS_BASEPARAMS );
          return;
       }
 
@@ -2436,18 +2436,18 @@ HB_FUNC( DBFCDXEXSETUP )
       {
          hb_errRT_BASE( EG_ARG, 2008,
             "Password exceeds maximum length (255 bytes)",
-            "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+            "CDXEx_Setup", HB_ERR_ARGS_BASEPARAMS );
          return;
       }
 
       /* 2nd arg, if present, must be a hash.  Silent accept of anything
-       * else hid typos like DbfcdxexSetup(cPass, "PBKDF2").               */
+       * else hid typos like CDXEx_Setup(cPass, "PBKDF2").               */
       if( pOptsRaw && ! HB_IS_NIL( pOptsRaw ) && ! pOpts )
       {
          hb_errRT_BASE( EG_ARG, 2008,
             "hOpts must be a hash of options (e.g. { \"kdf\" => \"PBKDF2\", "
             "\"iterations\" => 100000 })",
-            "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+            "CDXEx_Setup", HB_ERR_ARGS_BASEPARAMS );
          return;
       }
 
@@ -2469,7 +2469,7 @@ HB_FUNC( DBFCDXEXSETUP )
             {
                hb_errRT_BASE( EG_ARG, 2008,
                   "hOpts contains an invalid (non-string / empty) key",
-                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+                  "CDXEx_Setup", HB_ERR_ARGS_BASEPARAMS );
                return;
             }
             if( strcmp( szKey, "kdf" ) != 0 &&
@@ -2480,7 +2480,7 @@ HB_FUNC( DBFCDXEXSETUP )
                   "hOpts contains unknown key \"%.60s\" "
                   "(valid: \"kdf\", \"iterations\")", szKey );
                hb_errRT_BASE( EG_ARG, 2008, szMsg,
-                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+                  "CDXEx_Setup", HB_ERR_ARGS_BASEPARAMS );
                return;
             }
          }
@@ -2492,7 +2492,7 @@ HB_FUNC( DBFCDXEXSETUP )
             {
                hb_errRT_BASE( EG_ARG, 2008,
                   "hOpts[\"kdf\"] must be a string (\"HMAC\" or \"PBKDF2\")",
-                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+                  "CDXEx_Setup", HB_ERR_ARGS_BASEPARAMS );
                return;
             }
             szKdf = hb_itemGetCPtr( pKdf );
@@ -2505,7 +2505,7 @@ HB_FUNC( DBFCDXEXSETUP )
             {
                hb_errRT_BASE( EG_ARG, 2008,
                   "hOpts[\"kdf\"] must be \"HMAC\" or \"PBKDF2\"",
-                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+                  "CDXEx_Setup", HB_ERR_ARGS_BASEPARAMS );
                return;
             }
          }
@@ -2520,7 +2520,7 @@ HB_FUNC( DBFCDXEXSETUP )
             {
                hb_errRT_BASE( EG_ARG, 2008,
                   "hOpts[\"iterations\"] must be numeric",
-                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+                  "CDXEx_Setup", HB_ERR_ARGS_BASEPARAMS );
                return;
             }
             else
@@ -2536,7 +2536,7 @@ HB_FUNC( DBFCDXEXSETUP )
                   HB_CDXEX_PBKDF2_ITER_MIN,
                   ( unsigned ) HB_CDXEX_PBKDF2_ITER_MAX );
                hb_errRT_BASE( EG_ARG, 2008, szMsg,
-                  "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+                  "CDXEx_Setup", HB_ERR_ARGS_BASEPARAMS );
                return;
             }
 
@@ -2553,7 +2553,7 @@ HB_FUNC( DBFCDXEXSETUP )
             hb_errRT_BASE( EG_ARG, 2008,
                "hOpts[\"iterations\"] only applies when "
                "hOpts[\"kdf\"] == \"PBKDF2\"",
-               "DbfcdxexSetup", HB_ERR_ARGS_BASEPARAMS );
+               "CDXEx_Setup", HB_ERR_ARGS_BASEPARAMS );
             return;
          }
       }
@@ -2563,6 +2563,12 @@ HB_FUNC( DBFCDXEXSETUP )
       s_bGeneralFmt       = bFmt;
       s_u16GeneralIterKib = ( HB_U16 ) ( u32Iter / HB_CDXEX_PBKDF2_UNIT );
    }
+}
+
+/* Backward-compatible alias — use CDXEx_Setup() in new code */
+HB_FUNC( DBFCDXEXSETUP )
+{
+   HB_FUNC_EXEC( CDXEX_SETUP );
 }
 
 /*
@@ -2612,7 +2618,7 @@ void hb_cdxexSetPendingPasswordC( const char * szPass )
 }
 
 /* Internal C entry for cdxex_audit.c sinks: read the application-wide
- * general password set by DbfcdxexSetup().  Returns NULL when none is
+ * general password set by CDXEx_Setup().  Returns NULL when none is
  * active.  Used by the audit DBF sink as a fallback when InitAudit was
  * called without a sink-specific password.                             */
 const char * hb_cdxexGetGeneralPasswordC( void )
@@ -3432,7 +3438,7 @@ static HB_BOOL hb_cdxexMemoCrypt( LPCDXEXAREA pEx, const HB_BYTE * pRecBuf,
  * Encrypts all DBF records of the currently selected table IN PLACE.
  * Requirements:
  *   - Table must be open EXCLUSIVE via DBFCDXEX
- *   - DbfcdxexSetup() must have been called before the USE
+ *   - CDXEx_Setup() must have been called before the USE
  *   - Table must NOT already be encrypted
  *
  * Side effects:
@@ -3463,7 +3469,7 @@ HB_FUNC( CDXEX_ENCRYPTTABLE )
    if( ! pEx->fCryptoActive )
    {
       hb_errRT_BASE( EG_OPEN, 2002,
-         "Call DbfcdxexSetup() before USE to set the encryption key",
+         "Call CDXEx_Setup() before USE to set the encryption key",
          "CDXEX_EncryptTable", 0 );
       hb_retl( HB_FALSE );
       return;
@@ -3588,7 +3594,7 @@ HB_FUNC( CDXEX_DECRYPTTABLE )
    if( ! pEx->fCryptoActive )
    {
       hb_errRT_BASE( EG_OPEN, 2002,
-         "Call DbfcdxexSetup() before USE to set the decryption key",
+         "Call CDXEx_Setup() before USE to set the decryption key",
          "CDXEX_DecryptTable", 0 );
       hb_retl( HB_FALSE );
       return;
@@ -3658,7 +3664,7 @@ HB_FUNC( CDXEX_DECRYPTTABLE )
  * Returns a one-line summary of the current work area's encryption state.
  * Useful for debugging and diagnostics.
  */
-/* CDXEX_Version() -> "2.0"  (DBFCDXEX library version, HB_CDXEX_VERSION). */
+/* CDXEX_Version() -> "2.0a"  (DBFCDXEX library version, HB_CDXEX_VERSION). */
 HB_FUNC( CDXEX_VERSION )
 {
    hb_retc_const( HB_CDXEX_VERSION );

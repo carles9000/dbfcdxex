@@ -1,10 +1,12 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample01.prg
   Author.....: Charly 9000
   Created....: 2026-12-11  
   Version....: 1.0.0
   Description: Simple browse example                                  
  -----------------------------------------------------------*/
+#include "dbfcdxex.ch"
+
 #define DB_DIR     "data"
 #define DB_TBL     "data/browse.dbf"
 #define DB_PASS    "Browse123"
@@ -16,7 +18,7 @@ FUNCTION main()
    
    CLS 
    
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    
    BuildTable()     
    
@@ -29,7 +31,7 @@ FUNCTION main()
    @6,1 SAY 'CDXEX_Check( DB_TBL, 2, "WRONG" ) => ' + hb_ValToExp( CDXEX_Check( DB_TBL, 2, 'WRONG' ) )
    @7,1 SAY 'CDXEX_Info() (before open)        => ' + CDXEX_Info()
 
-   USE ( DB_TBL ) VIA 'DBFCDXEX' EXCLUSIVE NEW ALIAS enc   
+   USE ( DB_TBL ) VIA 'DBFCDXEX' EXCLUSIVE NEW ALIAS enc PASSWORD DB_PASS
 
    @8,1 SAY 'CDXEX_Info()                      => ' + CDXEX_Info()
 

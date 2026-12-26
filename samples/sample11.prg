@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample11.prg
   Author.....: Charly 9000
   Created....: 2026-12-08
@@ -77,7 +77,7 @@ PROCEDURE Main()
    cleanup()
 
    /* ---------- Build source: 5 records, no memo ------------------ */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    dbCreate( DB_SRC, aStructNoMemo(), "DBFCDXEX", .T., "src" )
    src->( dbAppend() )
    src->ID := 1 ; src->NM := "Uno"    ; src->DT := hb_SToD( "20261208" ) ; src->OK := .T.
@@ -92,10 +92,10 @@ PROCEDURE Main()
    src->( dbCloseArea() )
 
    /* ---------- COPY TO encrypted dest, same password ------------- */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_SRC ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS src
 
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    oOldEB := ErrorBlock( {| x | Break( x ) } )
    BEGIN SEQUENCE
       __dbCopy( DB_DST, , , , , , , "DBFCDXEX" )
@@ -110,7 +110,7 @@ PROCEDURE Main()
           ! lCopyRaised )
 
    /* ---------- Reopen destination with same password ------------- */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    oOldEB := ErrorBlock( {| x | Break( x ) } )
    BEGIN SEQUENCE
       USE ( DB_DST ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS dst
@@ -142,10 +142,10 @@ PROCEDURE Main()
    /* Same DBTF_PUTREC fast-path as COPY TO; before the strip the
     * sorted destination was equally unreadable.  Expected order by NM:
     *   Cinc(5) < Dos(2) < Quatre(4) < Tres(3) < Uno(1)                */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_SRC ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS src
 
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    oOldEB := ErrorBlock( {| x | Break( x ) } )
    BEGIN SEQUENCE
       src->( __dbSort( DB_SRT, { "NM/A" }, , , , , , "DBFCDXEX" ) )
@@ -159,7 +159,7 @@ PROCEDURE Main()
    check( "SORT TO encrypted->encrypted (no memo) does not raise", ;
           ! lSortRaised )
 
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    oOldEB := ErrorBlock( {| x | Break( x ) } )
    BEGIN SEQUENCE
       USE ( DB_SRT ) VIA "DBFCDXEX" EXCLUSIVE NEW ALIAS srt

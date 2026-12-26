@@ -46,13 +46,13 @@ PROCEDURE Main()
 
 
    /* Encrypt the table */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( cFile ) VIA "DBFCDXEX" EXCLUSIVE NEW
    CDXEX_EncryptTable()
    USE
 
    /* Open as DBFCDXEX -- full Info available */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( cFile ) VIA "DBFCDXEX" SHARED NEW
    ? "--- State: encrypted table, DBFCDXEX area open ---"
    ? "IsTableEncrypted:", CDXEX_IsTableEncrypted()

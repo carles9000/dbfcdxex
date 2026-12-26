@@ -1,4 +1,4 @@
-/*
+﻿/*
  * DBFCDXEX RDD test suite
  *
  * Mirrors the structure of harbour.core/tests/rddtest/cdxcl52.prg but:
@@ -97,7 +97,7 @@ return nil
    xsetup  -  injects crypto state before open / create
    ----------------------------------------------------------------------- */
 static function xsetup()
-   DbfcdxexSetup( s_cPass )
+   CDXEx_Setup( s_cPass )
 return nil
 
 /* -----------------------------------------------------------------------
@@ -379,7 +379,7 @@ endif
  * with subcode 2017 (never silently read ciphertext as plaintext). */
 s_nTested++
 dbcloseall()
-DbfcdxexSetup()          /* clear pending password (empty string would raise 2008) */
+CDXEx_Setup()          /* clear pending password (empty string would raise 2008) */
 lCaught := .f.
 begin sequence with {|oErr| break( oErr ) }
    use ( _DBNAME ) via "DBFCDXEX" shared new alias NOPW
@@ -397,7 +397,7 @@ endif
 /* ----- regression C: wrong password on a (possibly empty) marked table
  * must fail via canary with subcode 2009. */
 s_nTested++
-DbfcdxexSetup( "wrong-password" )
+CDXEx_Setup( "wrong-password" )
 lCaught := .f.
 begin sequence with {|oErr| break( oErr ) }
    use ( _DBNAME ) via "DBFCDXEX" shared new alias BADPW
@@ -420,7 +420,7 @@ cTbl := "_xtst_sec"
 aTbl := { { "NAME", "C", 20, 0 } }
 aeval( directory( "./" + cTbl + ".??x" ), {|x| ferase( x[1] ) } )
 ferase( "./" + cTbl + ".dbf" )
-DbfcdxexSetup( s_cPass )
+CDXEx_Setup( s_cPass )
 dbcreate( cTbl, aTbl, "DBFCDXEX" )
 use ( cTbl ) via "DBFCDXEX" exclusive new alias SECTBL
 for i := 1 to 20
@@ -456,12 +456,12 @@ endif
 cTbl := "_xtst_empty"
 aeval( directory( "./" + cTbl + ".??x" ), {|x| ferase( x[1] ) } )
 ferase( "./" + cTbl + ".dbf" )
-DbfcdxexSetup( s_cPass )
+CDXEx_Setup( s_cPass )
 dbcreate( cTbl, { { "F1", "C", 10, 0 } }, "DBFCDXEX" )
 dbcloseall()
 
 s_nTested++
-DbfcdxexSetup( "wrong-password" )
+CDXEx_Setup( "wrong-password" )
 lCaught := .f.
 begin sequence with {|oErr| break( oErr ) }
    use ( cTbl ) via "DBFCDXEX" shared new alias BADPWE
@@ -483,6 +483,6 @@ aeval( directory( "./_xtst_empty.??x" ), {|x| ferase( x[1] ) } )
 ferase( "./_xtst_empty.dbf" )
 
 /* restore the good password so test_close cleanup paths still work */
-DbfcdxexSetup( s_cPass )
+CDXEx_Setup( s_cPass )
 
 return nil

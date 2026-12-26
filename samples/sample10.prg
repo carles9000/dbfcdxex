@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample10.prg
   Author.....: Charly 9000
   Created....: 2026-12-08
@@ -83,7 +83,7 @@ PROCEDURE Main()
    ok( "plain L2 ok (not encrypted → nothing to probe)", hR[ "success" ] )
 
    /* ---- encrypted table ---- */
-   DbfcdxexSetup( PASS_OK )
+   CDXEx_Setup( PASS_OK )
    dbCreate( F_ENC, aStruct(), "DBFCDXEX" )
    USE ( F_ENC ) VIA "DBFCDXEX" EXCLUSIVE NEW
    dbAppend() ; FIELDPUT( 1, 1 ) ; FIELDPUT( 2, "Clau" ) ; FIELDPUT( 3, hb_SToD( "20261201" ) )
@@ -109,7 +109,7 @@ PROCEDURE Main()
    ok( "enc L2 without pass → !lOk",     ! hR[ "success" ] )
 
    /* ---- empty encrypted table: level 2 cannot verify password ---- */
-   DbfcdxexSetup( PASS_OK )
+   CDXEx_Setup( PASS_OK )
    dbCreate( F_EMPTY, aStruct(), "DBFCDXEX" )
 
    hR := CDXEX_Check( F_EMPTY, 2, PASS_OK )

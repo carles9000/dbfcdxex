@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample14.prg
   Author.....: Charly 9000
   Created....: 2026-12-08
@@ -137,7 +137,7 @@ RETURN nT1 - nT0
 
 STATIC FUNCTION bEncrypt( cBase, cPass )
    LOCAL nT0, nT1
-   DbfcdxexSetup( cPass )
+   CDXEx_Setup( cPass )
    USE ( cFile( cBase, "" ) ) VIA "DBFCDXEX" EXCLUSIVE NEW
    nT0 := hb_milliSeconds()
    CDXEX_EncryptTable()
@@ -147,7 +147,7 @@ RETURN nT1 - nT0
 
 STATIC FUNCTION bDecrypt( cBase, cPass )
    LOCAL nT0, nT1
-   DbfcdxexSetup( cPass )
+   CDXEx_Setup( cPass )
    USE ( cFile( cBase, "" ) ) VIA "DBFCDXEX" EXCLUSIVE NEW
    nT0 := hb_milliSeconds()
    CDXEX_DecryptTable()
@@ -158,7 +158,7 @@ RETURN nT1 - nT0
 STATIC FUNCTION bReadAll( cBase, cRdd, cPass )
    LOCAL nT0, nT1, nSum := 0
    IF ! Empty( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
    ENDIF
    USE ( cFile( cBase, "" ) ) VIA ( cRdd ) SHARED NEW
    nT0 := hb_milliSeconds()
@@ -174,7 +174,7 @@ RETURN nT1 - nT0
 STATIC FUNCTION bRandGoto( cBase, cRdd, cPass, nHits )
    LOCAL nT0, nT1, i, nR, nSum := 0
    IF ! Empty( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
    ENDIF
    USE ( cFile( cBase, "" ) ) VIA ( cRdd ) SHARED NEW
    nT0 := hb_milliSeconds()
@@ -190,7 +190,7 @@ RETURN nT1 - nT0
 STATIC FUNCTION bUpdateOne( cBase, cRdd, cPass )
    LOCAL nT0, nT1
    IF ! Empty( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
    ENDIF
    USE ( cFile( cBase, "" ) ) VIA ( cRdd ) EXCLUSIVE NEW
    dbGoTo( Int( s_nRecs / 2 ) )
@@ -204,7 +204,7 @@ RETURN nT1 - nT0
 STATIC FUNCTION bUpdateAll( cBase, cRdd, cPass )
    LOCAL nT0, nT1
    IF ! Empty( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
    ENDIF
    USE ( cFile( cBase, "" ) ) VIA ( cRdd ) EXCLUSIVE NEW
    nT0 := hb_milliSeconds()
@@ -221,7 +221,7 @@ RETURN nT1 - nT0
 STATIC FUNCTION bIndex( cBase, cRdd, cPass )
    LOCAL nT0, nT1
    IF ! Empty( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
    ENDIF
    USE ( cFile( cBase, "" ) ) VIA ( cRdd ) EXCLUSIVE NEW
    nT0 := hb_milliSeconds()
@@ -235,7 +235,7 @@ RETURN nT1 - nT0
 STATIC FUNCTION bSeek( cBase, cRdd, cPass, nHits )
    LOCAL nT0, nT1, i, nR
    IF ! Empty( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
    ENDIF
    USE ( cFile( cBase, "" ) ) VIA ( cRdd ) SHARED NEW
    OrdSetFocus( "TG_ID" )

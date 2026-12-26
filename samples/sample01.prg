@@ -45,7 +45,7 @@ PROCEDURE Main()
    USE
 
    /* Step 2 + 3: open via DBFCDXEX and encrypt */
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
 
    ? "Info (before encrypt):", CDXEX_Info()

@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: dbfcdxex_use.prg
   Author.....: Charly 9000
   Created....: 2026-12-19
@@ -35,7 +35,7 @@ FUNCTION dbUseAreaEx( lNewArea, cRdd, cTable, cAlias, lShared, lReadOnly, ;
    ENDIF
 
    /* PASSWORD sets a per-operation pending key that overrides the
-    * app-wide one set by DbfcdxexSetup(). */
+    * app-wide one set by CDXEx_Setup(). */
    IF HB_ISSTRING( cPassword )
       DbfcdxexSetPendingPass( cPassword )
    ENDIF

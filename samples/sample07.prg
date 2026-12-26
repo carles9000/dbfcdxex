@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample07.prg
   Author.....: Charly 9000
   Created....: 2026-12-08
@@ -66,20 +66,20 @@ PROCEDURE Main()
    dbAppend() ; FIELDPUT( 1, 3 ) ; FIELDPUT( 2, "Laia Puig"     ) ; FIELDPUT( 3,  875.25 )
    USE
 
-   DbfcdxexSetup( DB_PASS_OK )
+   CDXEx_Setup( DB_PASS_OK )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    CDXEX_EncryptTable()
    USE
 
    /* --- CORRECT password --- */
-   DbfcdxexSetup( DB_PASS_OK )
+   CDXEx_Setup( DB_PASS_OK )
    USE ( DB_FILE ) VIA "DBFCDXEX" SHARED NEW
    PrintTable( "CORRECT password (" + DB_PASS_OK + "):" )
    USE
    ?
 
    /* --- WRONG password --- must raise an error now ------------ */
-   DbfcdxexSetup( DB_PASS_WRONG )
+   CDXEx_Setup( DB_PASS_WRONG )
    IF raises( {|| dbUseArea( .T., "DBFCDXEX", DB_FILE, "wrong", .T. ) } )
       ? "WRONG password (" + DB_PASS_WRONG + "):"
       ? "  OK -- USE raised 'Invalid password' as expected"

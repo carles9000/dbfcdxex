@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample09.prg
   Author.....: Charly 9000
   Created....: 2026-12-08
@@ -57,7 +57,7 @@ PROCEDURE Main()
    ok( "plain: IsOurSign       = .F.", ! CDXEX_IsOurSign( F_PLAIN ) )
 
    /* 2) our encrypted table */
-   DbfcdxexSetup( "Secret123" )
+   CDXEx_Setup( "Secret123" )
    dbCreate( F_OURS, aStruct(), "DBFCDXEX" )
    ok( "ours : IsTableEncrypted = .T.",   CDXEX_IsTableEncrypted( F_OURS ) )
    ok( "ours : IsOurSign       = .T.",   CDXEX_IsOurSign( F_OURS ) )

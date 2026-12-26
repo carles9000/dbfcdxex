@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample13.prg
   Author.....: Charly 9000
   Created....: 2026-12-07
@@ -48,7 +48,7 @@ STATIC PROCEDURE Populate( cFile, cRdd, cPass )
    NEXT
    USE
    IF cRdd == "DBFCDXEX" .AND. ! EMPTY( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
       USE ( cFile ) VIA "DBFCDXEX" EXCLUSIVE NEW
       IF ! CDXEX_EncryptTable()
          ? "ERROR: CDXEX_EncryptTable failed for " + cFile
@@ -56,7 +56,7 @@ STATIC PROCEDURE Populate( cFile, cRdd, cPass )
       USE
    ENDIF
    IF ! EMPTY( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
    ENDIF
    USE ( cFile ) VIA ( cRdd ) EXCLUSIVE NEW
    INDEX ON FIELD->ID TAG TG_ID
@@ -69,7 +69,7 @@ STATIC FUNCTION BenchOpen( cFile, cRdd, cPass )
    nT0 := hb_milliSeconds()
    FOR n := 1 TO 10
       IF ! EMPTY( cPass )
-         DbfcdxexSetup( cPass )
+         CDXEx_Setup( cPass )
       ENDIF
       USE ( cFile ) VIA ( cRdd ) SHARED NEW
       USE
@@ -81,7 +81,7 @@ STATIC FUNCTION BenchRead( cFile, cRdd, cPass )
    LOCAL nT0, nT1
    LOCAL xDummy
    IF ! EMPTY( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
    ENDIF
    USE ( cFile ) VIA ( cRdd ) SHARED NEW
    dbGoTop()
@@ -102,7 +102,7 @@ STATIC FUNCTION BenchSeek( cFile, cRdd, cPass )
    LOCAL nT0, nT1
    LOCAL i, nHit := 0
    IF ! EMPTY( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
    ENDIF
    USE ( cFile ) VIA ( cRdd ) SHARED NEW
    ORDSETFOCUS( "TG_ID" )
@@ -121,7 +121,7 @@ STATIC FUNCTION BenchUpdate( cFile, cRdd, cPass )
    LOCAL nT0, nT1
    LOCAL i
    IF ! EMPTY( cPass )
-      DbfcdxexSetup( cPass )
+      CDXEx_Setup( cPass )
    ENDIF
    USE ( cFile ) VIA ( cRdd ) EXCLUSIVE NEW
    nT0 := hb_milliSeconds()

@@ -1,4 +1,4 @@
-<h1 style="display: flex; align-items: center;">
+﻿<h1 style="display: flex; align-items: center;">
   <img src="https://raw.githubusercontent.com/carles9000/carles9000.github.io/main/images/rdd.png" height="50" style="margin-right: 10px;">
   RDD DbfCdxEx
 </h1>
@@ -9,7 +9,7 @@
 the standard **DBFCDX** driver with transparent, per-file AES-256 encryption of
 records, memo blocks and CDX index pages. Applications that use
 `USE ... VIA "DBFCDX"` can switch to `USE ... VIA "DBFCDXEX"` after calling
-`DbfcdxexSetup( cPassword )` once at startup — the data-access code itself is
+`CDXEx_Setup( cPassword )` once at startup — the data-access code itself is
 unchanged.
 
 ---
@@ -37,7 +37,7 @@ PROCEDURE Main()
 
    RDDSetDefault( "DBFCDXEX" )
    
-   DbfcdxexSetup( "MyP@ssword123" ) // set with a general password
+   CDXEx_Setup( "MyP@ssword123" ) // set with a general password
    
    USE customers SHARED NEW   // If the table is encrypted, it opens it.
    USE sales SHARED NEW       // If the table is not encrypted, it opens it.

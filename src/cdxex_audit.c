@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: cdxex_audit.c
   Author.....: Charly 9000
   Created....: 2026-12-16
@@ -1088,7 +1088,7 @@ static void s_arm_pending_pass( const char * szPass )
 
 /* Resolve the password to use for the DBF audit sink.  Order:
  *   1) s_pSinkOpts["password"] when options is a hash (Fase B hash form).
- *   2) DbfcdxexSetup() general password as fallback.
+ *   2) CDXEx_Setup() general password as fallback.
  * Returns NULL when neither is set.                                     */
 static const char * s_sink_password( void )
 {
@@ -2257,7 +2257,7 @@ HB_FUNC( CDXEX_INITAUDIT )
          }
 
          /* Normalize p3.
-          *   NIL      -> no options (fallback to DbfcdxexSetup general key).
+          *   NIL      -> no options (fallback to CDXEx_Setup general key).
           *   STRING   -> DBF only: wrap into { "password" => p3 } (non-empty).
           *   HASH     -> validate contents.
           *   anything else -> hard error.                                   */

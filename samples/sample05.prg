@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: sample05.prg
   Author.....: Charly 9000
   Created....: 2026-12-07
@@ -49,7 +49,7 @@ PROCEDURE Main()
     *   ENDIF
     */
 
-   DbfcdxexSetup( DB_PASS )
+   CDXEx_Setup( DB_PASS )
    USE ( DB_FILE ) VIA "DBFCDXEX" EXCLUSIVE NEW
    IF ! CDXEX_IsTableEncrypted()
       IF CDXEX_EncryptTable()
