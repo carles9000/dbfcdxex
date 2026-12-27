@@ -978,6 +978,12 @@ static HB_ULONG hb_cdxIndexGetAvailPage( LPCDXINDEX pIndex, HB_BOOL fHeader )
          HB_BYTE byBuf[ 4 ];
          if( hb_fileReadAt( pFile, byBuf, 4, hb_cdxFilePageOffset( pIndex, ulPage ) ) != 4 )
             hb_errInternal( EDBF_READ, "hb_cdxIndexGetAvailPage: Read index page failed.", NULL, NULL );
+#ifdef HB_CDXEX
+         /* Free page's first 4 bytes = "next free" pointer. The page was
+            written through hb_cdxIndexFlushAvailPage which (below, patch C)
+            encrypts the whole page with nonce=ulPage. Decrypt symmetrically. */
+         CDXEX_PAGE_DECRYPT( pIndex, byBuf, 4, ulPage );
+#endif
 #ifdef HB_CDX_DBGUPDT
          cdxReadNO++;
 #endif
@@ -1009,6 +1015,9 @@ static HB_ULONG hb_cdxIndexGetAvailPage( LPCDXINDEX pIndex, HB_BOOL fHeader )
          byPageBuf = ( HB_BYTE * ) hb_xgrabz( nSize );
 
          hb_cdxIndexLockFlush( pIndex );
+#ifdef HB_CDXEX
+         CDXEX_PAGE_ENCRYPT( pIndex, byPageBuf, nSize, ulPage );
+#endif
          if( hb_fileWriteAt( pFile, byPageBuf, nSize,
                              hb_cdxFilePageOffset( pIndex, ulPage ) ) != nSize )
             hb_errInternal( EDBF_WRITE, "Write in index page failed.", NULL, NULL );
@@ -1074,10 +1083,26 @@ static void hb_cdxIndexFlushAvailPage( LPCDXINDEX pIndex )
       do
       {
          HB_PUT_LE_UINT32( byPageBuf, pLst->nextPage );
+#ifdef HB_CDXEX
+         {
+            HB_BYTE * pEncBuf = ( HB_BYTE * ) hb_xgrab( pIndex->uiPageLen );
+            memcpy( pEncBuf, byPageBuf, pIndex->uiPageLen );
+            CDXEX_PAGE_ENCRYPT( pIndex, pEncBuf, pIndex->uiPageLen, ulPage );
+            if( hb_fileWriteAt( pIndex->pFile, pEncBuf, pIndex->uiPageLen,
+                                hb_cdxFilePageOffset( pIndex, ulPage ) ) !=
+                ( HB_SIZE ) pIndex->uiPageLen )
+            {
+               hb_xfree( pEncBuf );
+               hb_errInternal( EDBF_WRITE, "Write in index page failed.", NULL, NULL );
+            }
+            hb_xfree( pEncBuf );
+         }
+#else
          if( hb_fileWriteAt( pIndex->pFile, byPageBuf, pIndex->uiPageLen,
                              hb_cdxFilePageOffset( pIndex, ulPage ) ) !=
              ( HB_SIZE ) pIndex->uiPageLen )
             hb_errInternal( EDBF_WRITE, "Write in index page failed.", NULL, NULL );
+#endif
 #ifdef HB_CDX_DBGUPDT
          cdxWriteNO++;
 #endif
@@ -1183,6 +1208,19 @@ static void hb_cdxIndexCheckVersion( LPCDXINDEX pIndex )
    }
 #ifdef HB_CDX_DBGUPDT
    cdxReadNO++;
+#endif
+#ifdef HB_CDXEX
+   /* Header page 0 is written through hb_cdxIndexPageWrite which encrypts
+      the full page with nonce=0. The 8 bytes at offset 0x04 must be
+      decrypted with the same keystream slice. Use a 16-byte aligned buffer
+      so the AES-CTR keystream positions match bytes [4..11] of block 0. */
+   {
+      HB_BYTE work[ 16 ];
+      memset( work, 0, 16 );
+      memcpy( &work[ 4 ], byBuf, 8 );
+      CDXEX_PAGE_DECRYPT( pIndex, work, 16, 0 );
+      memcpy( byBuf, &work[ 4 ], 8 );
+   }
 #endif
    ulFree = HB_GET_LE_UINT32( &byBuf[ 0 ] );
    ulVer  = HB_GET_BE_UINT32( &byBuf[ 4 ] );
@@ -1350,6 +1388,15 @@ static HB_BOOL hb_cdxIndexUnLockWrite( LPCDXINDEX pIndex )
          ( pIndex->ulVersion )++;
          HB_PUT_LE_UINT32( &byBuf[ 0 ], pIndex->freePage );
          HB_PUT_BE_UINT32( &byBuf[ 4 ], pIndex->ulVersion );
+#ifdef HB_CDXEX
+         {
+            HB_BYTE work[ 16 ];
+            memset( work, 0, 16 );
+            memcpy( &work[ 4 ], byBuf, 8 );
+            CDXEX_PAGE_ENCRYPT( pIndex, work, 16, 0 );
+            memcpy( byBuf, &work[ 4 ], 8 );
+         }
+#endif
          if( hb_fileWriteAt( pIndex->pFile, byBuf, 8, 0x04 ) != 8 )
          {
             hb_errInternal( EDBF_WRITE, "Write in index page failed (ver)", NULL, NULL );
@@ -1375,6 +1422,15 @@ static HB_BOOL hb_cdxIndexUnLockWrite( LPCDXINDEX pIndex )
       {
          HB_BYTE byBuf[ 4 ];
          HB_PUT_LE_UINT32( &byBuf[ 0 ], pIndex->freePage );
+#ifdef HB_CDXEX
+         {
+            HB_BYTE work[ 16 ];
+            memset( work, 0, 16 );
+            memcpy( &work[ 4 ], byBuf, 4 );
+            CDXEX_PAGE_ENCRYPT( pIndex, work, 16, 0 );
+            memcpy( byBuf, &work[ 4 ], 4 );
+         }
+#endif
          if( hb_fileWriteAt( pIndex->pFile, byBuf, 4, 0x04 ) != 4 )
          {
             hb_errInternal( EDBF_WRITE, "Write in index page failed (ver.ex)", NULL, NULL );
@@ -9144,12 +9200,42 @@ static void hb_cdxSortWritePage( LPCDXSORTINFO pSort )
       if( pSort->pTempFile == NULL )
          hb_errInternal( 9301, "hb_cdxSortWritePage: Could not create temporary file.", NULL, NULL );
       pSort->szTempFileName = hb_strdup( szName );
+#ifdef HB_CDXEX
+      /* Test hook: record the path so the harness can inspect the on-disk
+       * ciphertext after REINDEX when CDXEx_SortKeepTmp(.T.) was called.   */
+      if( s_cdxexSortKeepTmp )
+      {
+         hb_strncpy( s_cdxexSortLastTmp, szName,
+                     sizeof( s_cdxexSortLastTmp ) - 1 );
+      }
+#endif
    }
    pSort->pSwapPage[ pSort->ulCurPage ].ulKeys = pSort->ulKeys;
    pSort->pSwapPage[ pSort->ulCurPage ].nOffset = hb_fileSize( pSort->pTempFile );
+#ifdef HB_CDXEX
+   /* DBFCDXEX: the sort temp would otherwise leak cleartext index keys to
+    * disk whenever external sort is required (claves no caben en memoria).
+    * Encrypt a scratch copy so the in-memory sort buffer (pStartKey) remains
+    * usable by the caller; keystream is position-indexed by absolute temp
+    * offset, see hb_cdxexSortCrypt in dbfcdxex1.c.                          */
+   {
+      HB_BYTE * pEnc = ( HB_BYTE * ) hb_xgrab( nSize );
+      memcpy( pEnc, pSort->pStartKey, nSize );
+      CDXEX_SORT_CRYPT( pSort->pTag->pIndex->pArea, pEnc, nSize,
+                        pSort->pSwapPage[ pSort->ulCurPage ].nOffset );
+      if( hb_fileWriteAt( pSort->pTempFile, pEnc, nSize,
+                          pSort->pSwapPage[ pSort->ulCurPage ].nOffset ) != nSize )
+      {
+         hb_xfree( pEnc );
+         hb_errInternal( 9302, "hb_cdxSortWritePage: Write error in temporary file.", NULL, NULL );
+      }
+      hb_xfree( pEnc );
+   }
+#else
    if( hb_fileWriteAt( pSort->pTempFile, pSort->pStartKey,
                        nSize, pSort->pSwapPage[ pSort->ulCurPage ].nOffset ) != nSize )
       hb_errInternal( 9302, "hb_cdxSortWritePage: Write error in temporary file.", NULL, NULL );
+#endif
    pSort->ulKeys = 0;
    pSort->ulCurPage++;
 }
@@ -9167,6 +9253,14 @@ static void hb_cdxSortGetPageKey( LPCDXSORTINFO pSort, HB_ULONG ulPage,
       if( hb_fileReadAt( pSort->pTempFile, pSort->pSwapPage[ ulPage ].pKeyPool,
                          nSize, pSort->pSwapPage[ ulPage ].nOffset ) != nSize )
          hb_errInternal( 9303, "hb_cdxSortGetPageKey: Read error from temporary file.", NULL, NULL );
+#ifdef HB_CDXEX
+      /* DBFCDXEX: decrypt the slice just read; counter is driven by the
+       * absolute temp-file position, so partial reads of a previously
+       * written blob align with the original keystream.                    */
+      CDXEX_SORT_CRYPT( pSort->pTag->pIndex->pArea,
+                        pSort->pSwapPage[ ulPage ].pKeyPool,
+                        nSize, pSort->pSwapPage[ ulPage ].nOffset );
+#endif
       pSort->pSwapPage[ ulPage ].nOffset += nSize;
       pSort->pSwapPage[ ulPage ].ulKeyBuf = ulKeys;
       pSort->pSwapPage[ ulPage ].ulCurKey = 0;
@@ -9443,7 +9537,12 @@ static void hb_cdxSortFree( LPCDXSORTINFO pSort )
       hb_fileClose( pSort->pTempFile );
    if( pSort->szTempFileName )
    {
-      hb_fileDelete( pSort->szTempFileName );
+#ifdef HB_CDXEX
+      /* Test hook: leave the temp on disk when CDXEx_SortKeepTmp(.T.) so
+       * the harness can verify the on-disk ciphertext.                     */
+      if( ! s_cdxexSortKeepTmp )
+#endif
+         hb_fileDelete( pSort->szTempFileName );
       hb_xfree( pSort->szTempFileName );
    }
    if( pSort->pLastKey )

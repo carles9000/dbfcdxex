@@ -2,6 +2,48 @@
 
 All notable changes to DBFCDXEX are documented in this file.
 
+## 2.1 — 2026-12-27
+
+Point release addressing three bugs observed on Windows/BCC. They
+were independent but converged on the same root problem: I/O paths
+inside DBFCDX that bypassed the DBFCDXEX encryption hooks and left
+cleartext on disk.
+
+### Fixed
+- **1010 on concurrent APPEND to an encrypted CDX** (fixed earlier
+  in `b6f5f94`, shipped here as part of the 2.1 line). Five CDX I/O
+  paths that used `hb_fileWriteAt` / `hb_fileReadAt` directly now
+  flow through `CDXEX_PAGE_ENCRYPT` / `CDXEX_PAGE_DECRYPT`.
+- **`.cdx` left in cleartext after `PACK`, RT 2018 on reopen.**
+  `hb_cdxexDropIndexes` now forces the full close of the production
+  CDX (toggles `fHasTags` + `RDDI_STRICTSTRUCT` around
+  `SELF_ORDLSTCLEAR`) so `SELF_ORDLSTREBUILD` cannot find a stale
+  handle and rewrite the file with the old key. After PACK, a new
+  snapshot/recreate phase rebuilds every tag via `SELF_ORDCREATE`
+  against the freshly re-encrypted records, producing an encrypted
+  `.cdx` on disk. **Contract:** PACK leaves the production CDX
+  present and encrypted; the caller does not need to reindex.
+  **Limitation:** `IgnoreCase` (NOCASE) is not preserved — the
+  public `SELF_ORDCREATE` entry point does not expose the flag.
+- **REINDEX sort temp written in cleartext.** When `INDEX ON`
+  spills the key buffer to disk (claves que no caben en memoria),
+  `hb_cdxSortWritePage` wrote the sorted keys via `hb_fileWriteAt`
+  bypassing the page hooks. Added a position-indexed AES-256-CTR
+  primitive (`s_aesCtrAtPos`) and a new nonce base
+  `HB_CDXEX_SORT_BASE`; write path encrypts on a scratch copy,
+  read path decrypts in place. Keystream is indexed by absolute
+  temp-file offset so the read re-chunking done by
+  `hb_cdxSortOut` lines up with the write. Verified on a 50 000
+  record table with 240 B keys (12.2 MB temp, no cleartext marker
+  on disk).
+
+### Added
+- **Test-only sort-temp inspection helpers.**
+  `CDXEx_SortKeepTmp( .T. )` prevents `hb_cdxSortFree` from
+  deleting the temp at the end of REINDEX; `CDXEx_SortLastTmp()`
+  returns the retained path so a harness can verify the on-disk
+  ciphertext. Off by default; no effect on normal callers.
+
 ## 2.0a — 2026-12-26
 
 Maintenance bump on top of 2.0. One safety fix in the C layer, one

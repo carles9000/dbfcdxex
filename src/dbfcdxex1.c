@@ -164,7 +164,7 @@ typedef struct _CDXEXAREA
  *   Cipher is AES-256-CTR for both versions; only the KDF differs.
  *   Readers dispatch on the version byte.  Any other value is rejected at
  *   open via canary mismatch.                                              */
-#define HB_CDXEX_VERSION        "2.0a"
+#define HB_CDXEX_VERSION        "2.1"
 
 #define HB_CDXEX_HDR_SALT_OFS       0x0C
 #define HB_CDXEX_HDR_SALT_LEN       10        /* fmt 0x01 salt span       */
@@ -197,17 +197,55 @@ typedef struct _CDXEXAREA
 #define HB_CDXEX_DECRYPT( pEx, buf, sz, ofs ) \
    ( pEx )->pEngine->fn_decrypt( ( pEx )->aKey, ( buf ), ( sz ), \
                                  HB_CDXEX_NONCE( pEx, ofs ) )
+/* Nonce base for REINDEX sort temp (full definition grouped with the other
+ * _BASE constants in Part 4; declared here so that hb_cdxexSortCrypt can
+ * reference it before the Part 4 block.                                     */
+#define HB_CDXEX_SORT_BASE    ( ( HB_FOFFSET ) HB_LL( 0x400000000 ) )
 
 /* Forward declarations */
 static void hb_cdxexApplyEncrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
                                   HB_SIZE nSize, HB_ULONG ulPage );
 static void hb_cdxexApplyDecrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
                                   HB_SIZE nSize, HB_ULONG ulPage );
+static void hb_cdxexSortCrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
+                               HB_SIZE nSize, HB_FOFFSET nFilePos );
+
+/* Test-only sort-temp retention hook; the matching HB_FUNCs and the full
+ * definitions live at the end of this TU (search CDXEX_SORTKEEPTMP).  The
+ * `static` here keeps the symbols confined to this TU, and dbfcdx1.c
+ * (included below) references them inside hb_cdxSortWritePage /
+ * hb_cdxSortFree under #ifdef HB_CDXEX.                                   */
+static HB_BOOL s_cdxexSortKeepTmp;
+static char    s_cdxexSortLastTmp[ HB_PATH_MAX + 1 ];
 static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet );
 static HB_ERRCODE hb_cdxexWriteDBHeader( AREAP pArea );
 static void hb_cdxexDropIndexes( AREAP pArea );
 static HB_BOOL hb_cdxexMemoCrypt( LPCDXEXAREA pEx, const HB_BYTE * pRecBuf,
                                    HB_ULONG ulRecNo, HB_BOOL fEncrypt );
+
+/* Tag metadata snapshot captured before dropping indexes in PACK, so that
+ * after records are re-encrypted with the new key, the same indexes can be
+ * rebuilt in place via SELF_ORDCREATE -- pages written during the rebuild
+ * flow through the DBFCDXEX hooks with fOnDiskEncrypted=TRUE, producing an
+ * encrypted CDX on disk.  Note: IgnoreCase is not reachable via public
+ * SELF_ORDCREATE -- an index declared NOCASE loses that flag across a PACK
+ * (documented limitation).                                                 */
+typedef struct _CDXEX_TAG_META
+{
+   char *                   szBag;        /* full path of .cdx bag  */
+   char *                   szTag;        /* tag name               */
+   char *                   szKey;        /* key expression as text */
+   char *                   szFor;        /* FOR expression (may be NULL) */
+   HB_BOOL                  fUnique;
+   HB_BOOL                  fAscending;
+   HB_BOOL                  fCustom;
+   struct _CDXEX_TAG_META * pNext;
+} CDXEX_TAG_META, * LPCDXEX_TAG_META;
+
+static LPCDXEX_TAG_META hb_cdxexSnapshotIndexes( AREAP pArea );
+static HB_ERRCODE       hb_cdxexRecreateIndexes( AREAP pArea,
+                                                 LPCDXEX_TAG_META pMeta );
+static void             hb_cdxexFreeIndexSnapshot( LPCDXEX_TAG_META pMeta );
 
 #define HB_CDXEX_PACK_LOCK_EXT  ".pack.lock"
 
@@ -218,6 +256,11 @@ static HB_BOOL hb_cdxexMemoCrypt( LPCDXEXAREA pEx, const HB_BYTE * pRecBuf,
 #define CDXEX_PAGE_DECRYPT( pIdx, pBuf, nSz, ulPg ) \
    hb_cdxexApplyDecrypt( ( LPCDXEXAREA ) ( pIdx )->pArea, \
                          ( pBuf ), ( nSz ), ( ulPg ) )
+/* REINDEX sort temp (encrypt before write / decrypt after read).  Symmetric:
+ * same macro on both paths, driven by absolute file position in the temp.   */
+#define CDXEX_SORT_CRYPT( pCdxArea, pBuf, nSz, nFilePos ) \
+   hb_cdxexSortCrypt( ( LPCDXEXAREA ) ( pCdxArea ), \
+                      ( pBuf ), ( nSz ), ( nFilePos ) )
 
 #define HB_CDXEX   /* activates hooks + name + suppresses registration     */
 
@@ -519,6 +562,89 @@ static void s_aesCtr( const HB_BYTE * aKey, HB_BYTE * pBuf,
    }
 }
 
+/*
+ * Position-indexed AES-CTR, used by the REINDEX sort temp hooks.
+ *
+ * Unlike s_aesCtr (one logical message with nonce = nOffset, counter 0..N-1),
+ * this variant treats the whole temp file as a single keystream indexed by
+ * absolute byte position:
+ *      block_index        = nFilePos / 16        (high  64-bit of counter)
+ *      byte_within_block  = nFilePos % 16        (skipped prefix)
+ *      nonce_u64          = nNonce               (low   64-bit of counter)
+ *
+ * This lets a reader decrypt an arbitrary byte slice [nFilePos, nFilePos+nSize)
+ * even when it does not line up with the original hb_fileWriteAt chunk; sort
+ * read chunking differs from write chunking after hb_cdxSortOut recomputes
+ * ulPgKeys.
+ */
+static void s_aesCtrAtPos( const HB_BYTE * aKey, HB_BYTE * pBuf,
+                           HB_SIZE nSize, HB_FOFFSET nNonce,
+                           HB_FOFFSET nFilePos )
+{
+   HB_BYTE        ctrStack[ S_AES_CTR_STACK_BYTES ];
+   HB_BYTE        ksStack[  S_AES_CTR_STACK_BYTES ];
+   HB_BYTE *      pCtr    = ctrStack;
+   HB_BYTE *      pKs     = ksStack;
+   HB_ULONGLONG   ulPos   = ( HB_ULONGLONG ) ( HB_LONGLONG ) nFilePos;
+   HB_ULONGLONG   ulNonce = ( HB_ULONGLONG ) ( HB_LONGLONG ) nNonce;
+   HB_ULONGLONG   ulStart = ulPos >> 4;                /* block index       */
+   HB_SIZE        nPre    = ( HB_SIZE ) ( ulPos & 0xF );/* prefix byte count */
+   HB_SIZE        nTotal  = nPre + nSize;
+   HB_SIZE        nBlocks = ( nTotal + 15 ) / 16;
+   HB_SIZE        nCtrBytes = nBlocks * 16;
+   HB_BOOL        fHeap   = HB_FALSE;
+   HB_SIZE        i;
+   HB_ULONGLONG   nBlock;
+
+   if( nSize == 0 )
+      return;
+
+   if( ! hb_cdxexEnsureKey( aKey ) )
+      return;
+
+   if( nCtrBytes > S_AES_CTR_STACK_BYTES )
+   {
+      pCtr = ( HB_BYTE * ) hb_xgrab( nCtrBytes );
+      pKs  = ( HB_BYTE * ) hb_xgrab( nCtrBytes );
+      fHeap = HB_TRUE;
+   }
+
+   for( nBlock = 0; nBlock < nBlocks; nBlock++ )
+   {
+      HB_BYTE *    c = pCtr + nBlock * 16;
+      HB_ULONGLONG n = ulStart + nBlock;
+      c[  0 ] = ( HB_BYTE ) ( n       >> 56 );
+      c[  1 ] = ( HB_BYTE ) ( n       >> 48 );
+      c[  2 ] = ( HB_BYTE ) ( n       >> 40 );
+      c[  3 ] = ( HB_BYTE ) ( n       >> 32 );
+      c[  4 ] = ( HB_BYTE ) ( n       >> 24 );
+      c[  5 ] = ( HB_BYTE ) ( n       >> 16 );
+      c[  6 ] = ( HB_BYTE ) ( n       >>  8 );
+      c[  7 ] = ( HB_BYTE ) ( n            );
+      c[  8 ] = ( HB_BYTE ) ( ulNonce >> 56 );
+      c[  9 ] = ( HB_BYTE ) ( ulNonce >> 48 );
+      c[ 10 ] = ( HB_BYTE ) ( ulNonce >> 40 );
+      c[ 11 ] = ( HB_BYTE ) ( ulNonce >> 32 );
+      c[ 12 ] = ( HB_BYTE ) ( ulNonce >> 24 );
+      c[ 13 ] = ( HB_BYTE ) ( ulNonce >> 16 );
+      c[ 14 ] = ( HB_BYTE ) ( ulNonce >>  8 );
+      c[ 15 ] = ( HB_BYTE ) ( ulNonce       );
+   }
+
+   s_aesKeystream( pCtr, pKs, nCtrBytes );
+
+   /* Skip the first nPre keystream bytes (pre-block padding) and XOR the
+    * next nSize bytes against the caller's buffer.                        */
+   for( i = 0; i < nSize; i++ )
+      pBuf[ i ] ^= pKs[ nPre + i ];
+
+   if( fHeap )
+   {
+      hb_xfree( pCtr );
+      hb_xfree( pKs );
+   }
+}
+
 static const HB_CDXEX_ENGINE s_engineAes =
 {
    "aes256",
@@ -564,6 +690,24 @@ static void hb_cdxexApplyDecrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
       HB_CDXEX_DECRYPT( pExArea, pBuf, nSize, ( HB_FOFFSET ) ulPage );
 }
 
+/* REINDEX sort temp cipher (symmetric: same call for encrypt and decrypt).
+ * Called from hb_cdxSortWritePage / hb_cdxSortGetPageKey under HB_CDXEX via
+ * the CDXEX_SORT_CRYPT macro.  Nonce is a single area-scoped constant and
+ * the AES-CTR counter is driven by the absolute file offset, so any byte
+ * slice [nFilePos, nFilePos+nSize) decrypts correctly regardless of how the
+ * sort re-chunks reads after hb_cdxSortOut.                                */
+static void hb_cdxexSortCrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
+                               HB_SIZE nSize, HB_FOFFSET nFilePos )
+{
+   if( pExArea && pExArea->fCryptoActive &&
+       pExArea->fOnDiskEncrypted && pExArea->pEngine )
+   {
+      s_aesCtrAtPos( pExArea->aKey, pBuf, nSize,
+                     HB_CDXEX_NONCE( pExArea, HB_CDXEX_SORT_BASE ),
+                     nFilePos );
+   }
+}
+
 /* ======================================================================
    PART 4b - DBF record and FPT memo encryption
    ======================================================================
@@ -582,6 +726,8 @@ static void hb_cdxexApplyDecrypt( LPCDXEXAREA pExArea, HB_BYTE * pBuf,
 #define HB_CDXEX_DBF_BASE     ( ( HB_FOFFSET ) HB_LL( 0x100000000 ) )
 #define HB_CDXEX_MEMO_BASE    ( ( HB_FOFFSET ) HB_LL( 0x200000000 ) )
 #define HB_CDXEX_CANARY_BASE  ( ( HB_FOFFSET ) HB_LL( 0x300000000 ) )
+/* HB_CDXEX_SORT_BASE is defined earlier (near HB_CDXEX_NONCE) so that
+ * hb_cdxexSortCrypt can reference it.                                       */
 
 /* Plaintext canary bytes.  Stored encrypted at header offset 0x18 (4 B).
  * Open-time probe: decrypt the on-disk canary with the derived key; if it
@@ -1662,15 +1808,16 @@ static char * hb_cdxexPackLockName( DBFAREAP pDbf )
 
 static HB_ERRCODE hb_cdxexPack( AREAP pArea )
 {
-   LPCDXEXAREA  pEx  = ( LPCDXEXAREA ) pArea;
-   DBFAREAP     pDbf = &pEx->cdxarea.dbfarea;
-   HB_BYTE *    pBuf = NULL;
-   HB_ULONG     i;
-   HB_FOFFSET   nOfs;
-   HB_ERRCODE   errCode = HB_SUCCESS;
-   char *       szLock  = NULL;
-   PHB_FILE     pLock   = NULL;
-   HB_ULONG     ulBefore = pDbf->ulRecCount;
+   LPCDXEXAREA       pEx  = ( LPCDXEXAREA ) pArea;
+   DBFAREAP          pDbf = &pEx->cdxarea.dbfarea;
+   HB_BYTE *         pBuf = NULL;
+   HB_ULONG          i;
+   HB_FOFFSET        nOfs;
+   HB_ERRCODE        errCode = HB_SUCCESS;
+   char *            szLock  = NULL;
+   PHB_FILE          pLock   = NULL;
+   HB_ULONG          ulBefore = pDbf->ulRecCount;
+   LPCDXEX_TAG_META  pIdxSnap = NULL;
 
    if( hb_cdxexAuditBlockedByError( pEx ) )
    {
@@ -1717,6 +1864,9 @@ static HB_ERRCODE hb_cdxexPack( AREAP pArea )
       return HB_FAILURE;
 
    SELF_FLUSH( pArea );
+   /* Snapshot index metadata BEFORE drop; we re-create every tag after
+    * Phase 3 so the production CDX is rebuilt encrypted with the new key. */
+   pIdxSnap = hb_cdxexSnapshotIndexes( pArea );
    hb_cdxexDropIndexes( pArea );
 
    szLock = hb_cdxexPackLockName( pDbf );
@@ -1823,11 +1973,18 @@ static HB_ERRCODE hb_cdxexPack( AREAP pArea )
          pEx->fRecClear     = HB_FALSE;
          pEx->pDecBuf       = NULL;
          pEx->ulDecRec      = 0;
+
+         /* Phase 4: rebuild indexes from the snapshot.  fOnDiskEncrypted
+          * is TRUE and the new key is live, so pages written through the
+          * DBFCDXEX hooks are encrypted with the new salt/key.            */
+         if( pIdxSnap )
+            errCode = hb_cdxexRecreateIndexes( pArea, pIdxSnap );
       }
       else
          pEx->fOnDiskEncrypted = bPrevOnDisk;  /* best-effort restore */
    }
 
+   hb_cdxexFreeIndexSnapshot( pIdxSnap );
    hb_xfree( pBuf );
 
    if( szLock )
@@ -2798,15 +2955,126 @@ static HB_BOOL hb_cdxexHdrMarker( LPCDXEXAREA pEx, HB_BOOL bSet )
    return HB_TRUE;
 }
 
+/* Snapshot the in-memory tag metadata of every open bag.  Must be called
+ * BEFORE hb_cdxexDropIndexes, since drop frees the CDXTAG structures.    */
+static LPCDXEX_TAG_META hb_cdxexSnapshotIndexes( AREAP pArea )
+{
+   LPCDXAREA         pCdx  = ( LPCDXAREA ) pArea;
+   LPCDXINDEX        pIdx;
+   LPCDXEX_TAG_META  pHead = NULL, pTail = NULL;
+
+   for( pIdx = pCdx->lpIndexes; pIdx; pIdx = pIdx->pNext )
+   {
+      LPCDXTAG pTag;
+      for( pTag = pIdx->TagList; pTag; pTag = pTag->pNext )
+      {
+         LPCDXEX_TAG_META pMeta;
+         if( ! pTag->szName || ! pTag->KeyExpr )
+            continue;
+         pMeta = ( LPCDXEX_TAG_META ) hb_xgrab( sizeof( CDXEX_TAG_META ) );
+         memset( pMeta, 0, sizeof( CDXEX_TAG_META ) );
+         pMeta->szBag      = hb_strdup( pIdx->szFileName );
+         pMeta->szTag      = hb_strdup( pTag->szName );
+         pMeta->szKey      = hb_strdup( pTag->KeyExpr );
+         pMeta->szFor      = pTag->ForExpr ? hb_strdup( pTag->ForExpr ) : NULL;
+         pMeta->fUnique    = pTag->UniqueKey;
+         pMeta->fAscending = pTag->AscendKey;
+         pMeta->fCustom    = pTag->Custom;
+         if( pTail )
+            pTail->pNext = pMeta;
+         else
+            pHead = pMeta;
+         pTail = pMeta;
+      }
+   }
+   return pHead;
+}
+
+static void hb_cdxexFreeIndexSnapshot( LPCDXEX_TAG_META pMeta )
+{
+   while( pMeta )
+   {
+      LPCDXEX_TAG_META pNext = pMeta->pNext;
+      if( pMeta->szBag ) hb_xfree( pMeta->szBag );
+      if( pMeta->szTag ) hb_xfree( pMeta->szTag );
+      if( pMeta->szKey ) hb_xfree( pMeta->szKey );
+      if( pMeta->szFor ) hb_xfree( pMeta->szFor );
+      hb_xfree( pMeta );
+      pMeta = pNext;
+   }
+}
+
+/* Recreate indexes from a snapshot via the public SELF_ORDCREATE path.
+ * Pages written during ORDCREATE flow through DBFCDXEX hooks; if called
+ * with pEx->fOnDiskEncrypted=TRUE (and the new salt/key already in place),
+ * the resulting CDX on disk is encrypted with the new key.                */
+static HB_ERRCODE hb_cdxexRecreateIndexes( AREAP pArea,
+                                            LPCDXEX_TAG_META pMeta )
+{
+   HB_ERRCODE errCode = HB_SUCCESS;
+
+   while( pMeta && errCode == HB_SUCCESS )
+   {
+      DBORDERCREATEINFO oci;
+      LPDBORDERCONDINFO pCond;
+      PHB_ITEM          pExpr;
+
+      /* ORDSETCOND takes ownership of the pointer and frees it later via
+       * hb_waOrderCondition, so allocate on the heap and hand it off.     */
+      pCond = ( LPDBORDERCONDINFO ) hb_xgrab( sizeof( DBORDERCONDINFO ) );
+      memset( pCond, 0, sizeof( DBORDERCONDINFO ) );
+      pCond->fActive     = HB_TRUE;
+      pCond->fAll        = HB_TRUE;
+      pCond->fScoped     = HB_TRUE;
+      pCond->fAdditive   = HB_TRUE;
+      pCond->fDescending = ! pMeta->fAscending;
+      pCond->fCustom     = pMeta->fCustom;
+      pCond->abFor       = pMeta->szFor ? hb_strdup( pMeta->szFor ) : NULL;
+
+      if( SELF_ORDSETCOND( pArea, pCond ) != HB_SUCCESS )
+      {
+         errCode = HB_FAILURE;
+         break;
+      }
+
+      memset( &oci, 0, sizeof( oci ) );
+      pExpr              = hb_itemPutC( NULL, pMeta->szKey );
+      oci.lpdbOrdCondInfo = pArea->lpdbOrdCondInfo;
+      oci.abBagName       = pMeta->szBag;
+      oci.atomBagName     = pMeta->szTag;
+      oci.fUnique         = pMeta->fUnique;
+      oci.abExpr          = pExpr;
+      oci.itmCobExpr      = NULL;
+
+      if( SELF_ORDCREATE( pArea, &oci ) != HB_SUCCESS )
+         errCode = HB_FAILURE;
+
+      hb_itemRelease( pExpr );
+
+      /* Clear the OrdCondInfo we just installed.  SELF_ORDSETCOND( NULL )
+       * frees the previous allocation internally.                         */
+      SELF_ORDSETCOND( pArea, NULL );
+
+      pMeta = pMeta->pNext;
+   }
+
+   return errCode;
+}
+
 /* Helper: close all CDX index files attached to this area and delete them
  * from disk.  Must be called before an in-place encrypt/decrypt pass so
  * that index pages are not left in a mixed (partial) crypto state.       */
 static void hb_cdxexDropIndexes( AREAP pArea )
 {
    LPCDXAREA  pCdx = ( LPCDXAREA ) pArea;
+   DBFAREAP   pDbf = &pCdx->dbfarea;
    LPCDXINDEX pIdx;
    char **    aNames = NULL;
    int        nCount = 0, i;
+   HB_BOOL    bPrevHasTags;
+   HB_BOOL    bPrevStrict = HB_FALSE;
+   LPRDDNODE  pNode;
+   PHB_ITEM   pFlag;
 
    for( pIdx = pCdx->lpIndexes; pIdx; pIdx = pIdx->pNext )
       nCount++;
@@ -2817,7 +3085,36 @@ static void hb_cdxexDropIndexes( AREAP pArea )
       for( i = 0, pIdx = pCdx->lpIndexes; pIdx; pIdx = pIdx->pNext, i++ )
          aNames[ i ] = hb_strdup( pIdx->szFileName );
 
+      /* Force a FULL close.  SELF_ORDLSTCLEAR uses
+       *    (strictStruct ? fHasTags : autOpen)
+       * to decide whether to keep the production CDX open.  Under default
+       * settings (strictStruct=FALSE, autOpen=TRUE) it keeps the production
+       * open -- then SUPER_PACK's SELF_ORDLSTREBUILD would rewrite that CDX
+       * while fOnDiskEncrypted=FALSE, producing a cleartext index on disk
+       * (the PACK 2018 bug).  Temporarily pin strictStruct=TRUE and
+       * fHasTags=FALSE so fAll=TRUE and every index is truly closed.        */
+      bPrevHasTags = pDbf->fHasTags;
+      pDbf->fHasTags = HB_FALSE;
+
+      pNode = hb_rddGetNode( pArea->rddID );
+      pFlag = hb_itemPutL( NULL, HB_TRUE );
+      if( pNode )
+      {
+         SELF_RDDINFO( pNode, RDDI_STRICTSTRUCT, 0, pFlag );
+         bPrevStrict = hb_itemGetL( pFlag );
+         hb_itemPutL( pFlag, HB_TRUE );
+         SELF_RDDINFO( pNode, RDDI_STRICTSTRUCT, 0, pFlag );
+      }
+
       SELF_ORDLSTCLEAR( pArea );
+
+      if( pNode )
+      {
+         hb_itemPutL( pFlag, bPrevStrict );
+         SELF_RDDINFO( pNode, RDDI_STRICTSTRUCT, 0, pFlag );
+      }
+      hb_itemRelease( pFlag );
+      pDbf->fHasTags = bPrevHasTags;
 
       for( i = 0; i < nCount; i++ )
       {
@@ -3664,10 +3961,29 @@ HB_FUNC( CDXEX_DECRYPTTABLE )
  * Returns a one-line summary of the current work area's encryption state.
  * Useful for debugging and diagnostics.
  */
-/* CDXEX_Version() -> "2.0a"  (DBFCDXEX library version, HB_CDXEX_VERSION). */
+/* CDXEX_Version() -> "2.1"  (DBFCDXEX library version, HB_CDXEX_VERSION). */
 HB_FUNC( CDXEX_VERSION )
 {
    hb_retc_const( HB_CDXEX_VERSION );
+}
+
+/* Sort-temp retention hook (test-only; off by default).  State is
+ * forward-declared near the top of this TU because dbfcdx1.c (included
+ * inline) references it inside hb_cdxSortWritePage / hb_cdxSortFree.      */
+HB_FUNC( CDXEX_SORTKEEPTMP )
+{
+   if( HB_ISLOG( 1 ) )
+   {
+      s_cdxexSortKeepTmp = hb_parl( 1 );
+      if( ! s_cdxexSortKeepTmp )
+         s_cdxexSortLastTmp[ 0 ] = '\0';
+   }
+   hb_retl( s_cdxexSortKeepTmp );
+}
+
+HB_FUNC( CDXEX_SORTLASTTMP )
+{
+   hb_retc( s_cdxexSortLastTmp );
 }
 
 HB_FUNC( CDXEX_INFO )
