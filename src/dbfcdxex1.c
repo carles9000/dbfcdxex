@@ -76,6 +76,23 @@
 #include "hbapifs.h"    /* HB_FOFFSET, hb_fileReadAt/WriteAt/Flush, hb_fileDelete */
 #include "hbapierr.h"   /* hb_errRT_BASE                                    */
 #include "cdxex_audit.h"/* Sprint 2: RDD-level audit hooks                  */
+#include "hbcdxhook.h"  /* #DBFCDXEX 2.2 paso 1 — HB_CDX_PAGE_HOOK type       */
+#include "hbdbfhook.h"  /* #DBFCDXEX 2.2 paso 3 — DBF/FPT data hook API      */
+#include "hbcdxsort.h"  /* #DBFCDXEX 2.2 paso 4 — CDX REINDEX sort-temp hook */
+#include "hbdbfsession.h"/*#DBFCDXEX 2.2 paso 1 — HB_DBF_SESSION_HOOK type   */
+
+/* #DBFCDXEX 2.2 paso 7 — forward declarations of the per-area default
+ * hooks, so hb_cdxexOpen / hb_cdxexCreate can bind them into the area
+ * snapshot.  Definitions live further down in this TU.                 */
+static HB_BOOL hb_cdxexPageHook( void * pCdxIndex, HB_ULONG ulPage,
+                                 HB_BYTE * pBuf, HB_SIZE nSize,
+                                 HB_BOOL fWrite );
+static HB_BOOL hb_cdxexDbfDataHook( void * pArea, HB_FOFFSET nonce,
+                                    HB_UCHAR uKind, HB_BYTE * pBuf,
+                                    HB_SIZE nSize, HB_BOOL fWrite );
+static HB_BOOL hb_cdxexSortHook( void * pCdxArea, HB_BYTE * pBuf,
+                                 HB_SIZE nSize, HB_FOFFSET nFilePos,
+                                 HB_BOOL fWrite );
 
 /* Minimal FPT definitions — mirror of hbrddfpt.h.  We do NOT include that
  * header because it redefines SUPERTABLE to (&fptSuper), which would break
@@ -133,6 +150,22 @@ typedef struct _CDXEXAREA
    HB_BOOL                   fAuditRead;      /* at least one lRead trigger    */
    HB_BOOL                   fAuditInFlight;  /* anti-recursion guard          */
    HB_BOOL                   fAuditSinkError; /* sticky sink failure           */
+   /* #DBFCDXEX 2.2 paso 1 — per-area snapshot of the global hook registry.
+    * Captured in Open/Create BEFORE SUPER_* so that any auto-opened
+    * production .cdx reads its page 0 under a stable per-area context
+    * ("timbre por puerta").  Not consumed in paso 1; call-sites still
+    * read the global registry and remain as the compatibility fallback
+    * during migration (plan step 7 retires the global path).            */
+   HB_CDX_PAGE_HOOK          pCtxPageHook;    /* hb_cdxPageHookGet()    @OPEN  */
+   HB_DBF_DATA_HOOK          pCtxDataHook;    /* hb_dbfDataHookGet()    @OPEN  */
+   HB_CDX_SORT_HOOK          pCtxSortHook;    /* hb_cdxSortHookGet()    @OPEN  */
+   HB_DBF_SESSION_HOOK       pCtxSessHook;    /* hb_dbfSessionHookGet() @OPEN  */
+   /* #DBFCDXEX 2.2 paso 8 — NOCASE preservation across PACK + public create.
+    * Read by the HB_CDXEX branch in src/dbfcdx1.c#hb_cdxOrderCreate to force
+    * fNoCase for the tag being created.  Set by hb_cdxexRecreateIndexes for
+    * every tag whose snapshot captured IgnoreCase=TRUE, and by the public
+    * HB_FUNC CDXEX_ORDCREATENOCASE wrapper.  Always cleared after use.    */
+   HB_BOOL                   fPackNoCaseHint;
 } CDXEXAREA, * LPCDXEXAREA;
 
 /* ADS-like on-disk header layout
@@ -164,7 +197,7 @@ typedef struct _CDXEXAREA
  *   Cipher is AES-256-CTR for both versions; only the KDF differs.
  *   Readers dispatch on the version byte.  Any other value is rejected at
  *   open via canary mismatch.                                              */
-#define HB_CDXEX_VERSION        "2.1"
+#define HB_CDXEX_VERSION        "2.2"
 
 #define HB_CDXEX_HDR_SALT_OFS       0x0C
 #define HB_CDXEX_HDR_SALT_LEN       10        /* fmt 0x01 salt span       */
@@ -227,9 +260,9 @@ static HB_BOOL hb_cdxexMemoCrypt( LPCDXEXAREA pEx, const HB_BYTE * pRecBuf,
  * after records are re-encrypted with the new key, the same indexes can be
  * rebuilt in place via SELF_ORDCREATE -- pages written during the rebuild
  * flow through the DBFCDXEX hooks with fOnDiskEncrypted=TRUE, producing an
- * encrypted CDX on disk.  Note: IgnoreCase is not reachable via public
- * SELF_ORDCREATE -- an index declared NOCASE loses that flag across a PACK
- * (documented limitation).                                                 */
+ * encrypted CDX on disk.  IgnoreCase is captured here (paso 8) and routed
+ * back to hb_cdxOrderCreate through CDXEXAREA.fPackNoCaseHint, so NOCASE
+ * tags survive PACK without a public NOCASE clause in SELF_ORDCREATE.      */
 typedef struct _CDXEX_TAG_META
 {
    char *                   szBag;        /* full path of .cdx bag  */
@@ -239,6 +272,7 @@ typedef struct _CDXEX_TAG_META
    HB_BOOL                  fUnique;
    HB_BOOL                  fAscending;
    HB_BOOL                  fCustom;
+   HB_BOOL                  fIgnoreCase;  /* #DBFCDXEX 2.2 paso 8      */
    struct _CDXEX_TAG_META * pNext;
 } CDXEX_TAG_META, * LPCDXEX_TAG_META;
 
@@ -248,6 +282,30 @@ static HB_ERRCODE       hb_cdxexRecreateIndexes( AREAP pArea,
 static void             hb_cdxexFreeIndexSnapshot( LPCDXEX_TAG_META pMeta );
 
 #define HB_CDXEX_PACK_LOCK_EXT  ".pack.lock"
+
+/* #DBFCDXEX 2.2 paso 3 — thin wrappers that route DBF record / FPT memo
+ * crypto through the public hb_dbfDataHook.  The default hook (installed
+ * by hb_cdxexRddInit) delegates to HB_CDXEX_ENCRYPT/DECRYPT, so behaviour
+ * is unchanged for our own areas; a USRRDD may install a different hook.
+ * If no hook is installed (shouldn't happen for DBFCDXEX areas after
+ * RddInit ran), the buffer is left untouched.
+ * 2.2+ paso 3 (contexto por area): read the hook from the area snapshot
+ * captured at OPEN (pCtxDataHook, paso 1), so each door carries the hook
+ * that was global when it opened ("timbre por puerta").                  */
+#define HB_CDXEX_HOOK_DBF_REC( pEx, buf, sz, ofs, fWr ) \
+   do { \
+      HB_DBF_DATA_HOOK __h = ( pEx )->pCtxDataHook; \
+      if( __h != NULL ) \
+         __h( ( pEx ), ( ofs ), HB_DBF_HOOK_REC, \
+              ( buf ), ( sz ), ( fWr ) ); \
+   } while( 0 )
+#define HB_CDXEX_HOOK_DBF_MEMO( pEx, buf, sz, ofs, fWr ) \
+   do { \
+      HB_DBF_DATA_HOOK __h = ( pEx )->pCtxDataHook; \
+      if( __h != NULL ) \
+         __h( ( pEx ), ( ofs ), HB_DBF_HOOK_MEMO, \
+              ( buf ), ( sz ), ( fWr ) ); \
+   } while( 0 )
 
 /* Macros expanded inside dbfcdx1.c when HB_CDXEX is defined.             */
 #define CDXEX_PAGE_ENCRYPT( pIdx, pBuf, nSz, ulPg ) \
@@ -794,8 +852,9 @@ static void hb_cdxexEnsureDecrypted( LPCDXEXAREA pEx )
 
    if( ! pEx->fRecClear )
    {
-      HB_CDXEX_DECRYPT( pEx, pDbf->pRecord, pDbf->uiRecordLen,
-                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo );
+      HB_CDXEX_HOOK_DBF_REC( pEx, pDbf->pRecord, pDbf->uiRecordLen,
+                             HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo,
+                             HB_FALSE );
       pEx->fRecClear = HB_TRUE;
       pEx->pDecBuf   = pDbf->pRecord;
       pEx->ulDecRec  = pDbf->ulRecNo;
@@ -898,7 +957,8 @@ static HB_ERRCODE hb_cdxexAuditEmit( LPCDXEXAREA pEx, CDXEX_CMD cmd,
    }
 
    pEx->fAuditInFlight = HB_TRUE;
-   rc = cdxex_audit_emit_c( szPath, cmd, szField, pOld, pNew, pExt );
+   rc = cdxex_audit_emit_c( szPath, cmd, szField, pOld, pNew, pExt,
+                            pEx->pCtxSessHook );
    pEx->fAuditInFlight = HB_FALSE;
 
    if( ! pExtras )
@@ -918,7 +978,9 @@ static HB_ERRCODE hb_cdxexAuditEmitPath( const char * szPath, CDXEX_CMD cmd,
    cdxex_audit_resolve_for( szPath, &fAud, NULL );
    if( ! fAud )
       return HB_SUCCESS;
-   return cdxex_audit_emit_c( szPath, cmd, NULL, NULL, NULL, pExtras );
+   /* OPEN_DENIED runs before the work area is attached: no per-area
+    * session hook available, pass NULL (event will carry no user).      */
+   return cdxex_audit_emit_c( szPath, cmd, NULL, NULL, NULL, pExtras, NULL );
 }
 
 /* Emit OPEN_DENIED carrying the originating error code as 'cargo'.
@@ -998,8 +1060,9 @@ static HB_ERRCODE hb_cdxexAppend( AREAP pArea, HB_BOOL bUnLockAll )
    if( errCode == HB_SUCCESS && pEx->fCryptoActive && pEx->fOnDiskEncrypted &&
        pEx->pEngine && ! pArea->fEof && pDbf->ulRecNo != 0 )
    {
-      HB_CDXEX_ENCRYPT( pEx, pDbf->pRecord, pDbf->uiRecordLen,
-                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo );
+      HB_CDXEX_HOOK_DBF_REC( pEx, pDbf->pRecord, pDbf->uiRecordLen,
+                             HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo,
+                             HB_TRUE );
       pEx->fRecClear = HB_FALSE;   /* pRecord now holds ciphertext */
 
       if( pDbf->fShared && pDbf->pDataFile )
@@ -1061,7 +1124,7 @@ static HB_ERRCODE hb_cdxexGetValue( AREAP pArea, HB_USHORT uiIndex,
 
          memcpy( pBuf, hb_itemGetCPtr( pItem ), nLen );
          pBuf[ nLen ] = 0;
-         HB_CDXEX_DECRYPT( pEx, pBuf, nLen, nNonce );
+         HB_CDXEX_HOOK_DBF_MEMO( pEx, pBuf, nLen, nNonce, HB_FALSE );
          hb_itemPutCL( pItem, ( const char * ) pBuf, nLen );
          hb_xfree( pBuf );
       }
@@ -1180,7 +1243,7 @@ static HB_ERRCODE hb_cdxexPutValue( AREAP pArea, HB_USHORT uiIndex,
 
       memcpy( pBuf, hb_itemGetCPtr( pItem ), nLen );
       pBuf[ nLen ] = 0;
-      HB_CDXEX_ENCRYPT( pEx, pBuf, nLen, nNonce );
+      HB_CDXEX_HOOK_DBF_MEMO( pEx, pBuf, nLen, nNonce, HB_TRUE );
       pEncItem = hb_itemNew( NULL );
       hb_itemPutCL( pEncItem, ( const char * ) pBuf, nLen );
       hb_xfree( pBuf );
@@ -1261,8 +1324,9 @@ static HB_ERRCODE hb_cdxexPutRec( AREAP pArea, const HB_BYTE * pBuffer )
 
    if( pEx->fRecClear )
    {
-      HB_CDXEX_ENCRYPT( pEx, pDbf->pRecord, pDbf->uiRecordLen,
-                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo );
+      HB_CDXEX_HOOK_DBF_REC( pEx, pDbf->pRecord, pDbf->uiRecordLen,
+                             HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) pDbf->ulRecNo,
+                             HB_TRUE );
       pEx->fRecClear = HB_FALSE;   /* pRecord now matches on-disk ciphertext */
    }
 
@@ -1300,6 +1364,11 @@ static HB_ERRCODE hb_cdxexNewArea( AREAP pArea )
       pEx->fAuditRead       = HB_FALSE;
       pEx->fAuditInFlight   = HB_FALSE;
       pEx->fAuditSinkError  = HB_FALSE;
+      /* #DBFCDXEX 2.2 paso 1 — per-area hook context, populated at OPEN. */
+      pEx->pCtxPageHook     = NULL;
+      pEx->pCtxDataHook     = NULL;
+      pEx->pCtxSortHook     = NULL;
+      pEx->pCtxSessHook     = NULL;
    }
    return errCode;
 }
@@ -1412,6 +1481,16 @@ static HB_ERRCODE hb_cdxexOpen( AREAP pArea, LPDBOPENINFO pOpenInfo )
    HB_BYTE     hdr[ 32 ];
    HB_BOOL     fHdrRead = HB_FALSE;
    HB_BOOL     fMarked  = HB_FALSE;
+
+   /* #DBFCDXEX 2.2 paso 7 — bind DBFCDXEX's own hooks directly into the
+    * area, without going through the global registry.  The global is no
+    * longer touched by DBFCDXEX: USRRDDs register there for their own
+    * (non-DBFCDXEX) areas.  Decorating a DBFCDXEX area from outside will
+    * land in paso 9 via an explicit per-area API.                       */
+   pEx->pCtxPageHook = hb_cdxexPageHook;
+   pEx->pCtxDataHook = hb_cdxexDbfDataHook;
+   pEx->pCtxSortHook = hb_cdxexSortHook;
+   pEx->pCtxSessHook = cdxex_audit_default_session_hook();
 
    /* Detect an interrupted PACK: the .pack.lock sidecar is only present
     * if a previous DBFCDXEX_PACK crashed before completing re-encryption.
@@ -1671,6 +1750,13 @@ static HB_ERRCODE hb_cdxexCreate( AREAP pArea, LPDBOPENINFO pOpenInfo )
    LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
    HB_ERRCODE  errCode;
 
+   /* #DBFCDXEX 2.2 paso 7 — bind DBFCDXEX's own hooks directly into the
+    * area, no global registry touched.  Same rationale as hb_cdxexOpen.  */
+   pEx->pCtxPageHook = hb_cdxexPageHook;
+   pEx->pCtxDataHook = hb_cdxexDbfDataHook;
+   pEx->pCtxSortHook = hb_cdxexSortHook;
+   pEx->pCtxSessHook = cdxex_audit_default_session_hook();
+
    hb_cdxexActivateCrypto( pEx );
    if( pEx->pEngine && pEx->szPendPass[ 0 ] )
    {
@@ -1746,7 +1832,7 @@ static HB_ERRCODE hb_cdxexClose( AREAP pArea )
       pEx->fAuditInFlight = HB_TRUE;
       auditRc = cdxex_audit_emit_c(
          pEx->cdxarea.dbfarea.szDataFileName ? pEx->cdxarea.dbfarea.szDataFileName : "",
-         CDXEX_CMD_CLOSE, NULL, NULL, NULL, NULL );
+         CDXEX_CMD_CLOSE, NULL, NULL, NULL, NULL, pEx->pCtxSessHook );
       pEx->fAuditInFlight = HB_FALSE;
    }
 
@@ -1895,8 +1981,9 @@ static HB_ERRCODE hb_cdxexPack( AREAP pArea )
                          pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
       { errCode = HB_FAILURE; break; }
 
-      HB_CDXEX_DECRYPT( pEx, pBuf, pDbf->uiRecordLen,
-                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i );
+      HB_CDXEX_HOOK_DBF_REC( pEx, pBuf, pDbf->uiRecordLen,
+                             HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i,
+                             HB_FALSE );
 
       if( ! hb_cdxexMemoCrypt( pEx, pBuf, i, HB_FALSE ) )
       { errCode = HB_FAILURE; break; }
@@ -1941,6 +2028,16 @@ static HB_ERRCODE hb_cdxexPack( AREAP pArea )
 
       if( errCode == HB_SUCCESS )
       {
+         /* #DBFCDXEX 2.2 — turn fOnDiskEncrypted back ON *before* the
+          * re-encrypt loop.  hb_cdxexDbfDataHook short-circuits when the
+          * flag is off (same guard used by reads), so writing records
+          * through HB_CDXEX_HOOK_DBF_REC with the flag still cleared left
+          * them cleartext on disk while the header carried the encrypted
+          * marker — close+reopen then "decrypted" plaintext and returned
+          * garbage.  Loop uses direct hb_fileReadAt/WriteAt so no SUPER
+          * callback fires; safe to flip the flag here.                   */
+         pEx->fOnDiskEncrypted = HB_TRUE;
+
          for( i = 1; i <= pDbf->ulRecCount; i++ )
          {
             nOfs = ( HB_FOFFSET ) pDbf->uiHeaderLen +
@@ -1953,8 +2050,9 @@ static HB_ERRCODE hb_cdxexPack( AREAP pArea )
             if( ! hb_cdxexMemoCrypt( pEx, pBuf, i, HB_TRUE ) )
             { errCode = HB_FAILURE; break; }
 
-            HB_CDXEX_ENCRYPT( pEx, pBuf, pDbf->uiRecordLen,
-                              HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i );
+            HB_CDXEX_HOOK_DBF_REC( pEx, pBuf, pDbf->uiRecordLen,
+                                   HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i,
+                                   HB_TRUE );
 
             if( hb_fileWriteAt( pDbf->pDataFile, pBuf,
                                 pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
@@ -1964,7 +2062,6 @@ static HB_ERRCODE hb_cdxexPack( AREAP pArea )
 
       if( errCode == HB_SUCCESS )
       {
-         pEx->fOnDiskEncrypted = HB_TRUE;
          hb_cdxexHdrMarker( pEx, HB_TRUE );
          hb_fileFlush( pDbf->pDataFile, HB_TRUE );
          if( pDbf->pMemoFile )
@@ -2494,6 +2591,89 @@ HB_FUNC_STATIC( DBFCDXEX_GETFUNCTABLE )
       hb_retni( HB_FAILURE );
 }
 
+/* #DBFCDXEX 2.2 — CDX page hook implementation (paso 2).
+ * Caller passes pIndex (opaque LPCDXINDEX) directly, so we never need
+ * to walk cdxarea.lpIndexes -- important because during ORDCREATE the
+ * freshly-allocated index is not yet linked, and walking would miss it.
+ * rddID guard keeps unrelated DBFCDX areas safe in case the shared hook
+ * pointer is ever reached from a foreign compilation unit.             */
+static HB_BOOL hb_cdxexPageHook( void *    pCdxIndex,
+                                 HB_ULONG  ulPage,
+                                 HB_BYTE * pBuf,
+                                 HB_SIZE   nSize,
+                                 HB_BOOL   fWrite )
+{
+   LPCDXINDEX  pIndex = ( LPCDXINDEX ) pCdxIndex;
+   LPCDXEXAREA pExArea;
+
+   if( pIndex == NULL || pIndex->pArea == NULL ||
+       pIndex->pArea->dbfarea.area.rddID != s_cdxexRddId )
+      return HB_TRUE;
+
+   pExArea = ( LPCDXEXAREA ) pIndex->pArea;
+   if( ! pExArea->fCryptoActive || ! pExArea->fOnDiskEncrypted ||
+       pExArea->pEngine == NULL )
+      return HB_TRUE;
+
+   if( fWrite )
+      hb_cdxexApplyEncrypt( pExArea, pBuf, nSize, ulPage );
+   else
+      hb_cdxexApplyDecrypt( pExArea, pBuf, nSize, ulPage );
+
+   return HB_TRUE;
+}
+
+/* #DBFCDXEX 2.2 — DBF record + FPT memo data hook (paso 3).
+ * Single process-global hook covers both kinds via uKind.  Default
+ * implementation here delegates to the same AES-CTR engine that the
+ * direct HB_CDXEX_ENCRYPT/DECRYPT macros used before paso 3.  A USRRDD
+ * (paso 6) can install its own hook to intercept or reimplement.         */
+static HB_BOOL hb_cdxexDbfDataHook( void *      pArea,
+                                    HB_FOFFSET  nonce,
+                                    HB_UCHAR    uKind,
+                                    HB_BYTE *   pBuf,
+                                    HB_SIZE     nSize,
+                                    HB_BOOL     fWrite )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pArea;
+
+   HB_SYMBOL_UNUSED( uKind );   /* same crypto path for REC and MEMO */
+
+   if( pEx == NULL ||
+       ( ( AREAP ) pEx )->rddID != s_cdxexRddId ||
+       ! pEx->fCryptoActive || ! pEx->fOnDiskEncrypted ||
+       pEx->pEngine == NULL )
+      return HB_TRUE;
+
+   if( fWrite )
+      HB_CDXEX_ENCRYPT( pEx, pBuf, nSize, nonce );
+   else
+      HB_CDXEX_DECRYPT( pEx, pBuf, nSize, nonce );
+
+   return HB_TRUE;
+}
+
+/* #DBFCDXEX 2.2 — CDX REINDEX sort-temp hook (paso 4).
+ * Default implementation delegates to hb_cdxexSortCrypt (AES-CTR streaming
+ * keyed on absolute file offset).  A USRRDD may install its own hook.    */
+static HB_BOOL hb_cdxexSortHook( void *      pCdxArea,
+                                 HB_BYTE *   pBuf,
+                                 HB_SIZE     nSize,
+                                 HB_FOFFSET  nFilePos,
+                                 HB_BOOL     fWrite )
+{
+   LPCDXEXAREA pEx = ( LPCDXEXAREA ) pCdxArea;
+
+   HB_SYMBOL_UNUSED( fWrite );   /* AES-CTR is symmetric */
+
+   if( pEx == NULL ||
+       ( ( AREAP ) pEx )->rddID != s_cdxexRddId )
+      return HB_TRUE;
+
+   hb_cdxexSortCrypt( pEx, pBuf, nSize, nFilePos );
+   return HB_TRUE;
+}
+
 static void hb_cdxexRddInit( void * cargo )
 {
    HB_SYMBOL_UNUSED( cargo );
@@ -2506,7 +2686,13 @@ static void hb_cdxexRddInit( void * cargo )
       if( hb_rddRegister( "DBFCDXEXBASE", RDT_FULL ) <= 1 )
       {
          if( hb_rddRegister( "DBFCDXEX", RDT_FULL ) <= 1 )
+         {
+            /* #DBFCDXEX 2.2 paso 7 — no global hook registration.  Each
+             * area binds its own hooks in hb_cdxexOpen/hb_cdxexCreate; the
+             * process-wide registry stays untouched and is left to USRRDD
+             * consumers that need to operate on non-DBFCDXEX areas.      */
             return;
+         }
       }
    }
    hb_errInternal( HB_EI_RDDINVALID, NULL, NULL, NULL );
@@ -2980,6 +3166,7 @@ static LPCDXEX_TAG_META hb_cdxexSnapshotIndexes( AREAP pArea )
          pMeta->fUnique    = pTag->UniqueKey;
          pMeta->fAscending = pTag->AscendKey;
          pMeta->fCustom    = pTag->Custom;
+         pMeta->fIgnoreCase = pTag->IgnoreCase;
          if( pTail )
             pTail->pNext = pMeta;
          else
@@ -3011,7 +3198,8 @@ static void hb_cdxexFreeIndexSnapshot( LPCDXEX_TAG_META pMeta )
 static HB_ERRCODE hb_cdxexRecreateIndexes( AREAP pArea,
                                             LPCDXEX_TAG_META pMeta )
 {
-   HB_ERRCODE errCode = HB_SUCCESS;
+   LPCDXEXAREA pEx     = ( LPCDXEXAREA ) pArea;
+   HB_ERRCODE  errCode = HB_SUCCESS;
 
    while( pMeta && errCode == HB_SUCCESS )
    {
@@ -3046,8 +3234,13 @@ static HB_ERRCODE hb_cdxexRecreateIndexes( AREAP pArea,
       oci.abExpr          = pExpr;
       oci.itmCobExpr      = NULL;
 
+      /* #DBFCDXEX 2.2 paso 8 — route the captured IgnoreCase through the
+       * per-area hint so dbfcdx1.c#hb_cdxOrderCreate can force fNoCase
+       * for this tag.  SELF_ORDCREATE has no NOCASE field. */
+      pEx->fPackNoCaseHint = pMeta->fIgnoreCase;
       if( SELF_ORDCREATE( pArea, &oci ) != HB_SUCCESS )
          errCode = HB_FAILURE;
+      pEx->fPackNoCaseHint = HB_FALSE;
 
       hb_itemRelease( pExpr );
 
@@ -3715,10 +3908,7 @@ static HB_BOOL hb_cdxexMemoCrypt( LPCDXEXAREA pEx, const HB_BYTE * pRecBuf,
           ( HB_SIZE ) ulSize )
       { hb_xfree( pMemoBuf ); return HB_FALSE; }
 
-      if( fEncrypt )
-         HB_CDXEX_ENCRYPT( pEx, pMemoBuf, ulSize, nNonce );
-      else
-         HB_CDXEX_DECRYPT( pEx, pMemoBuf, ulSize, nNonce );
+      HB_CDXEX_HOOK_DBF_MEMO( pEx, pMemoBuf, ulSize, nNonce, fEncrypt );
 
       if( hb_fileWriteAt( pDbf->pMemoFile, pMemoBuf, ulSize, payloadOfs ) !=
           ( HB_SIZE ) ulSize )
@@ -3825,6 +4015,15 @@ HB_FUNC( CDXEX_ENCRYPTTABLE )
    pBuf = ( HB_BYTE * ) hb_xgrab( pDbf->uiRecordLen );
    bOk  = HB_TRUE;
 
+   /* #DBFCDXEX 2.2 — turn fOnDiskEncrypted ON *before* the encrypt loop.
+    * hb_cdxexDbfDataHook and HB_CDXEX_HOOK_DBF_MEMO short-circuit when the
+    * flag is cleared, so running the loop with it still FALSE would leave
+    * records and memo blocks cleartext on disk while hb_cdxexHdrMarker
+    * still flipped the header bit on success — reopen then "decrypts"
+    * plaintext and produces garbage (sample08 step 5, 1012).  Same
+    * pattern as the PACK fix (2a598f0).  Rolled back on loop failure.   */
+   pEx->fOnDiskEncrypted = HB_TRUE;
+
    for( i = 1; i <= pDbf->ulRecCount && bOk; i++ )
    {
       nOfs = ( HB_FOFFSET ) pDbf->uiHeaderLen +
@@ -3837,8 +4036,9 @@ HB_FUNC( CDXEX_ENCRYPTTABLE )
       if( ! hb_cdxexMemoCrypt( pEx, pBuf, i, HB_TRUE ) )
       { bOk = HB_FALSE; break; }
 
-      HB_CDXEX_ENCRYPT( pEx, pBuf, pDbf->uiRecordLen,
-                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i );
+      HB_CDXEX_HOOK_DBF_REC( pEx, pBuf, pDbf->uiRecordLen,
+                             HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i,
+                             HB_TRUE );
 
       if( hb_fileWriteAt( pDbf->pDataFile, pBuf,
                           pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
@@ -3852,8 +4052,13 @@ HB_FUNC( CDXEX_ENCRYPTTABLE )
       hb_fileFlush( pDbf->pDataFile, HB_TRUE );
       if( pDbf->pMemoFile )
          hb_fileFlush( pDbf->pMemoFile, HB_TRUE );
-      pDbf->fValidBuffer    = HB_FALSE;
-      pEx->fOnDiskEncrypted = HB_TRUE;
+      pDbf->fValidBuffer = HB_FALSE;
+      /* fOnDiskEncrypted already TRUE (hoisted above) */
+   }
+   else
+   {
+      /* loop failed — roll back the hoisted flag */
+      pEx->fOnDiskEncrypted = HB_FALSE;
    }
    hb_retl( bOk );
 }
@@ -3927,8 +4132,9 @@ HB_FUNC( CDXEX_DECRYPTTABLE )
                          pDbf->uiRecordLen, nOfs ) != pDbf->uiRecordLen )
       { bOk = HB_FALSE; break; }
 
-      HB_CDXEX_DECRYPT( pEx, pBuf, pDbf->uiRecordLen,
-                        HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i );
+      HB_CDXEX_HOOK_DBF_REC( pEx, pBuf, pDbf->uiRecordLen,
+                             HB_CDXEX_DBF_BASE + ( HB_FOFFSET ) i,
+                             HB_FALSE );
 
       /* record is now plaintext: parse memo pointers and decrypt FPT      */
       if( ! hb_cdxexMemoCrypt( pEx, pBuf, i, HB_FALSE ) )
@@ -3961,7 +4167,7 @@ HB_FUNC( CDXEX_DECRYPTTABLE )
  * Returns a one-line summary of the current work area's encryption state.
  * Useful for debugging and diagnostics.
  */
-/* CDXEX_Version() -> "2.1"  (DBFCDXEX library version, HB_CDXEX_VERSION). */
+/* CDXEX_Version() -> "2.2"  (DBFCDXEX library version, HB_CDXEX_VERSION). */
 HB_FUNC( CDXEX_VERSION )
 {
    hb_retc_const( HB_CDXEX_VERSION );
@@ -4020,4 +4226,53 @@ HB_FUNC( CDXEX_INFO )
                 ( unsigned long ) pDbf->ulRecCount,
                 pDbf->fShared ? "SHARED" : "EXCLUSIVE" );
    hb_retc( buf );
+}
+
+/*
+ * CDXEx_OrdCreateNoCase( cBag, cTag, cExpr [, lUnique] ) -> lOk
+ *
+ * Public NOCASE index create.  SELF_ORDCREATE does not expose a NOCASE
+ * flag -- Harbour's standard INDEX command has no NOCASE clause -- so
+ * DBFCDXEX routes it through the per-area fPackNoCaseHint, the same
+ * mechanism used by PACK to preserve IgnoreCase across a rebuild
+ * (#DBFCDXEX 2.2 paso 8).
+ *
+ * Only valid on the current DBFCDXEX work area; returns .F. otherwise.
+ */
+HB_FUNC( CDXEX_ORDCREATENOCASE )
+{
+   LPCDXEXAREA  pEx;
+   const char * szBag  = hb_parc( 1 );
+   const char * szTag  = hb_parc( 2 );
+   PHB_ITEM     pExpr  = hb_param( 3, HB_IT_STRING );
+
+   if( ! hb_cdxexCurArea( &pEx ) ||
+       ( ( szBag == NULL || *szBag == '\0' ) &&
+         ( szTag == NULL || *szTag == '\0' ) ) ||
+       pExpr == NULL )
+   {
+      hb_retl( HB_FALSE );
+      return;
+   }
+
+   {
+      AREAP             pArea = ( AREAP ) pEx;
+      DBORDERCREATEINFO oci;
+      HB_ERRCODE        err;
+
+      memset( &oci, 0, sizeof( oci ) );
+      oci.lpdbOrdCondInfo = pArea->lpdbOrdCondInfo;
+      oci.abBagName       = szBag;
+      oci.atomBagName     = szTag;
+      oci.fUnique         = HB_ISLOG( 4 ) ? ( HB_BOOL ) hb_parl( 4 )
+                                           : hb_setGetUnique();
+      oci.abExpr          = pExpr;
+      oci.itmCobExpr      = NULL;
+
+      pEx->fPackNoCaseHint = HB_TRUE;
+      err = SELF_ORDCREATE( pArea, &oci );
+      pEx->fPackNoCaseHint = HB_FALSE;
+
+      hb_retl( err == HB_SUCCESS );
+   }
 }

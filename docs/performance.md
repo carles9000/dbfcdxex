@@ -1,4 +1,4 @@
-# Performance: plain vs encrypted - DBFCDXEX v2.0
+# Performance: plain vs encrypted - DBFCDXEX v2.2
 
 What encryption costs in practice. Identical operations on the same
 table as plain DBFCDX and as DBFCDXEX with AES-256. Absolute times
@@ -66,6 +66,12 @@ is exactly why the percentages differ between platforms.
   are written.
 - **One-time operations are one-time.** Encrypting or decrypting a
   100k-record table in place takes under two seconds.
+- **2.2 hooks cost nothing when unused.** The five public hooks
+  (`hbcdxhook`, `hbcdxsort`, `hbdbfhook`, `hbdbfmemohook`,
+  `hbdbfsession`) sit on a NULL-pointer branch; with no hook
+  installed the generated code is a single conditional jump. The
+  DBFCDXEX crypto itself is a hook consumer, so these numbers
+  already include one layer of indirection.
 
 ## Reproduce it yourself
 

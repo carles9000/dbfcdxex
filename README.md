@@ -116,6 +116,8 @@ table).
 | `sample16` | Append-in-clear regression: `dbAppend()` writes encrypted even with hot lazy-decrypt cache (TBrowse context) |
 | `sample17` | RDD-level coverage: memo file I/O rejection, `Deleted()` after `dbGoTo`, `ZAP`/`PACK` preserve salt+marker |
 | `sample18` | `WITH AUDIT` real-world walkthrough: same employees table against the three sinks in succession |
+| `sample19` | **2.2 hooks** — logging-only hooks on CDX page / sort / DBF / FPT I/O. Build with `go_msvc64_usr sample19` |
+| `sample20` | **2.2 hooks** — toy stream-cipher on CDX page writes, companion to sample19 but transforming. Build with `go_msvc64_usr sample20` |
 | `browse`   | Simple browse example on an encrypted table |
 | `rddtest`  | rddtest from Harbour |
 

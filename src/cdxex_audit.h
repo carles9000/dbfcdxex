@@ -19,6 +19,7 @@
 #define CDXEX_AUDIT_H_
 
 #include "hbapi.h"
+#include "hbdbfsession.h"
 
 typedef enum
 {
@@ -70,6 +71,9 @@ extern void cdxex_audit_resolve_for( const char * szTablePath,
  *   szField     : field name or NULL (write hooks for PUTVALUE/GETVALUE)
  *   pOld, pNew  : Harbour items (caller owns) or NULL; copied into event
  *   pExtras     : optional hash of extra keys to merge (owned by caller)
+ *   pSessHook   : session identity hook captured by the work area at OPEN
+ *                 time (DBFCDXEX 2.2 paso 5).  NULL = no session resolver
+ *                 (e.g. OPEN_DENIED before area is attached).
  * Returns HB_SUCCESS if the sink accepted (or no trigger matched);
  * HB_FAILURE propagates the sink's rejection so the caller can flag the
  * work area as sticky-failed and return HB_FAILURE from the RDD hook.  */
@@ -78,6 +82,12 @@ extern HB_ERRCODE cdxex_audit_emit_c( const char * szTablePath,
                                        const char * szField,
                                        PHB_ITEM pOld,
                                        PHB_ITEM pNew,
-                                       PHB_ITEM pExtras );
+                                       PHB_ITEM pExtras,
+                                       HB_DBF_SESSION_HOOK pSessHook );
+
+/* #DBFCDXEX 2.2 paso 7: return the DBFCDXEX default session identity hook
+ * so the OPEN/CREATE of a DBFCDXEX area can bind it directly into the
+ * per-area snapshot, without touching the global registry.             */
+extern HB_DBF_SESSION_HOOK cdxex_audit_default_session_hook( void );
 
 #endif /* CDXEX_AUDIT_H_ */

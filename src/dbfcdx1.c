@@ -78,6 +78,10 @@
 #include "hbregex.h"
 #include "hbapicdp.h"
 
+/* #DBFCDXEX 2.2 — public hook APIs: CDX page (paso 1), sort temp (paso 4) */
+#include "hbcdxhook.h"
+#include "hbcdxsort.h"
+
 #define hb_cdxFilePageOffset( I, B )      ( ( HB_FOFFSET ) ( B ) << ( ( I )->fLargeFile ? ( I )->uiPageBits : 0 ) )
 #define hb_cdxFilePageNum( I, O )         ( ( HB_ULONG ) ( ( O ) >> ( ( I )->fLargeFile ? ( I )->uiPageBits : 0 ) ) )
 #define hb_cdxFilePageNext( I, C )        ( ( C ) << ( ( I )->fLargeFile ? 0 : ( I )->uiPageBits ) )
@@ -123,6 +127,12 @@ static int hb_cdxPageRootSplit( LPCDXPAGE pPage );
 static void hb_cdxSortFree( LPCDXSORTINFO pSort );
 
 static RDDFUNCS cdxSuper;
+
+/* #DBFCDXEX 2.2 hook page I/O — storage + API live in hbcdxhook.c
+ * so this file can be textually included by dbfcdxex1.c without
+ * producing duplicate symbols. Invocation sites below use
+ * hb_cdxPageHookGet() (one indirect load per page I/O, negligible
+ * next to the disk cost).                                         */
 
 
 #ifdef HB_CDX_DSPDBG_INFO
@@ -1143,25 +1153,49 @@ static void hb_cdxIndexPageWrite( LPCDXINDEX pIndex, HB_ULONG ulPage,
       hb_errInternal( 9102, "hb_cdxIndexPageWrite on not locked index file.", NULL, NULL );
    hb_cdxIndexLockFlush( pIndex );
 
-/* DBFCDXEX: encrypt index page before write */
-#ifdef HB_CDXEX
+/* #DBFCDXEX hook page write — a registered hook transforms the buffer
+ * in place (encrypt); then we write.  No hook: plain.
+ * 2.2+ paso 2 (contexto por área): inside the HB_CDXEX TU the hook
+ * pointer is read from the area snapshot captured at OPEN, so each
+ * door carries the hook that was global when it opened ("timbre por
+ * puerta").  Plain DBFCDX TU keeps the global registry.           */
    {
-      HB_BYTE * pEncBuf = ( HB_BYTE * ) hb_xgrab( nSize );
-      memcpy( pEncBuf, pBuffer, nSize );
-      CDXEX_PAGE_ENCRYPT( pIndex, pEncBuf, nSize, ulPage );
-      if( hb_fileWriteAt( pIndex->pFile, pEncBuf, nSize,
-                          hb_cdxFilePageOffset( pIndex, ulPage ) ) != nSize )
-      {
-         hb_xfree( pEncBuf );
-         hb_errInternal( EDBF_WRITE, "Write in index page failed.", NULL, NULL );
-      }
-      hb_xfree( pEncBuf );
-   }
+#ifdef HB_CDXEX
+      HB_CDX_PAGE_HOOK pPageHook =
+         ( ( LPCDXEXAREA ) pIndex->pArea )->pCtxPageHook;
 #else
-   if( hb_fileWriteAt( pIndex->pFile, pBuffer, nSize,
-                       hb_cdxFilePageOffset( pIndex, ulPage ) ) != nSize )
-      hb_errInternal( EDBF_WRITE, "Write in index page failed.", NULL, NULL );
+      HB_CDX_PAGE_HOOK pPageHook = hb_cdxPageHookGet();
 #endif
+      HB_FOFFSET       nOff      = hb_cdxFilePageOffset( pIndex, ulPage );
+      if( pPageHook != NULL )
+      {
+         HB_BYTE * pHookBuf = ( HB_BYTE * ) hb_xgrab( nSize );
+         HB_BOOL   fProceed;
+
+         memcpy( pHookBuf, pBuffer, nSize );
+         fProceed = pPageHook( pIndex, ulPage, pHookBuf, nSize, HB_TRUE );
+         /* #DBFCDXEX 2.2 paso 6 — fail-closed.  If the hook refuses to
+          * transform (encryption error, broken key, etc.), do NOT skip
+          * the write silently.  hb_errInternal is irrecoverable here
+          * because ORDCREATE has internal checkpoints that would mask a
+          * recoverable error and continue, leaving a half-written tag;
+          * aborting the process is consistent with how the plain write
+          * fail is handled a few lines below.                          */
+         if( ! fProceed )
+         {
+            hb_xfree( pHookBuf );
+            hb_errInternal( EDBF_WRITE, "Index page hook refused write.", NULL, NULL );
+         }
+         if( hb_fileWriteAt( pIndex->pFile, pHookBuf, nSize, nOff ) != nSize )
+         {
+            hb_xfree( pHookBuf );
+            hb_errInternal( EDBF_WRITE, "Write in index page failed.", NULL, NULL );
+         }
+         hb_xfree( pHookBuf );
+      }
+      else if( hb_fileWriteAt( pIndex->pFile, pBuffer, nSize, nOff ) != nSize )
+         hb_errInternal( EDBF_WRITE, "Write in index page failed.", NULL, NULL );
+   }
    pIndex->fChanged = HB_TRUE;
 #ifdef HB_CDX_DBGUPDT
    cdxWriteNO++;
@@ -1181,10 +1215,25 @@ static void hb_cdxIndexPageRead( LPCDXINDEX pIndex, HB_ULONG ulPage,
                       hb_cdxFilePageOffset( pIndex, ulPage ) ) != nSize )
       hb_errInternal( EDBF_READ, "hb_cdxIndexPageRead: Read index page failed.", NULL, NULL );
 
-/* DBFCDXEX: decrypt index page after read */
+/* #DBFCDXEX hook page read — a registered hook owns the decrypt.
+ * If no hook, the buffer stays as read.
+ * 2.2+ paso 2 (contexto por área): inside the HB_CDXEX TU use the
+ * per-area snapshot so "timbre por puerta" also applies to reads.  */
+   {
 #ifdef HB_CDXEX
-   CDXEX_PAGE_DECRYPT( pIndex, pBuffer, nSize, ulPage );
+      HB_CDX_PAGE_HOOK pPageHook =
+         ( ( LPCDXEXAREA ) pIndex->pArea )->pCtxPageHook;
+#else
+      HB_CDX_PAGE_HOOK pPageHook = hb_cdxPageHookGet();
 #endif
+      /* #DBFCDXEX 2.2 paso 6 — fail-closed read: a hook that refuses to
+       * decrypt must abort via hb_errInternal (same reason as the write
+       * path above: cdx internals would otherwise swallow a recoverable
+       * error and feed garbage keys to the merger).                    */
+      if( pPageHook != NULL &&
+          ! pPageHook( pIndex, ulPage, pBuffer, nSize, HB_FALSE ) )
+         hb_errInternal( EDBF_READ, "Index page hook refused read.", NULL, NULL );
+   }
 
 #ifdef HB_CDX_DBGUPDT
    cdxReadNO++;
@@ -3073,6 +3122,9 @@ static int hb_cdxPageKeyLeafBalance( LPCDXPAGE pPage, int iChildRet )
 
 static int hb_cdxPageKeyIntBalance( LPCDXPAGE pPage, int iChildRet )
 {
+   /* #DBFCDXEX local fix (pre-upstream patch, carried over from 15efbb8):
+    * defensive zero-init of childs[] and lpTmpPage so later early-out
+    * branches cannot read uninitialized pointers.                       */
    LPCDXPAGE childs[ CDX_BALANCE_INTPAGES + 2 ] = { NULL }, lpTmpPage = NULL;
    int iFirstKey, iBlncKeys = CDX_BALANCE_INTPAGES;
    int iLen = pPage->TagParent->uiLen + 8, iKeys = 0, iNeedKeys,
@@ -3146,6 +3198,9 @@ static int hb_cdxPageKeyIntBalance( LPCDXPAGE pPage, int iChildRet )
    }
    iNeedKeys = ( iKeys + pPage->TagParent->MaxKeys - 1 )
                        / pPage->TagParent->MaxKeys;
+/* #DBFCDXEX local fix (pre-upstream patch, carried over from 15efbb8):
+ * rebalance heuristic — bump iNeedKeys to 2 when the slab is large
+ * enough to justify splitting instead of collapsing.                  */
 #if 1
    if( iNeedKeys == 1 && iBlncKeys > 1 && childs[ 0 ]->Left != CDX_DUMMYNODE &&
        childs[ iBlncKeys - 1 ]->Right != CDX_DUMMYNODE &&
@@ -7954,6 +8009,16 @@ static HB_ERRCODE hb_cdxOrderCreate( CDXAREAP pArea, LPDBORDERCREATEINFO pOrderI
    if( uiLen > pIndex->uiMaxKeyLen )
       uiLen = pIndex->uiMaxKeyLen;
 
+#ifdef HB_CDXEX
+   /* #DBFCDXEX 2.2 paso 8 — SELF_ORDCREATE has no NOCASE field, so DBFCDXEX
+    * routes it through a per-area hint for two scenarios: (1) PACK
+    * rebuilding tags whose IgnoreCase was snapshotted, and (2) the public
+    * HB_FUNC CDXEX_ORDCREATENOCASE wrapper.  The caller owns setting and
+    * clearing the hint around the call.                                   */
+   if( ( ( LPCDXEXAREA ) pArea )->fPackNoCaseHint )
+      fNoCase = HB_TRUE;
+#endif
+
    pTag = hb_cdxIndexAddTag( pIndex, szTagName, hb_itemGetCPtr( pOrderInfo->abExpr ),
                              pKeyExp, bType, uiLen, szFor, pForExp,
                              fAscend, pOrderInfo->fUnique, fNoCase, fCustom, HB_FALSE );
@@ -9212,30 +9277,43 @@ static void hb_cdxSortWritePage( LPCDXSORTINFO pSort )
    }
    pSort->pSwapPage[ pSort->ulCurPage ].ulKeys = pSort->ulKeys;
    pSort->pSwapPage[ pSort->ulCurPage ].nOffset = hb_fileSize( pSort->pTempFile );
-#ifdef HB_CDXEX
-   /* DBFCDXEX: the sort temp would otherwise leak cleartext index keys to
-    * disk whenever external sort is required (claves no caben en memoria).
-    * Encrypt a scratch copy so the in-memory sort buffer (pStartKey) remains
-    * usable by the caller; keystream is position-indexed by absolute temp
-    * offset, see hb_cdxexSortCrypt in dbfcdxex1.c.                          */
+   /* #DBFCDXEX 2.2 paso 4 — route sort-temp write through the public hook.
+    * If registered, a scratch copy is encrypted (pStartKey is still needed
+    * in cleartext by the in-memory sort after the write).  No hook → plain
+    * write, i.e. DBFCDX stand-alone behaviour.
+    * 2.2+ paso 4 (contexto por area): inside the HB_CDXEX TU the hook
+    * pointer is read from the area snapshot captured at OPEN.             */
    {
-      HB_BYTE * pEnc = ( HB_BYTE * ) hb_xgrab( nSize );
-      memcpy( pEnc, pSort->pStartKey, nSize );
-      CDXEX_SORT_CRYPT( pSort->pTag->pIndex->pArea, pEnc, nSize,
-                        pSort->pSwapPage[ pSort->ulCurPage ].nOffset );
-      if( hb_fileWriteAt( pSort->pTempFile, pEnc, nSize,
-                          pSort->pSwapPage[ pSort->ulCurPage ].nOffset ) != nSize )
-      {
-         hb_xfree( pEnc );
-         hb_errInternal( 9302, "hb_cdxSortWritePage: Write error in temporary file.", NULL, NULL );
-      }
-      hb_xfree( pEnc );
-   }
+#ifdef HB_CDXEX
+      HB_CDX_SORT_HOOK pSortHook =
+         ( ( LPCDXEXAREA ) pSort->pTag->pIndex->pArea )->pCtxSortHook;
 #else
-   if( hb_fileWriteAt( pSort->pTempFile, pSort->pStartKey,
-                       nSize, pSort->pSwapPage[ pSort->ulCurPage ].nOffset ) != nSize )
-      hb_errInternal( 9302, "hb_cdxSortWritePage: Write error in temporary file.", NULL, NULL );
+      HB_CDX_SORT_HOOK pSortHook = hb_cdxSortHookGet();
 #endif
+      HB_FOFFSET       nOff      = pSort->pSwapPage[ pSort->ulCurPage ].nOffset;
+
+      if( pSortHook != NULL )
+      {
+         HB_BYTE * pEnc = ( HB_BYTE * ) hb_xgrab( nSize );
+         memcpy( pEnc, pSort->pStartKey, nSize );
+         /* #DBFCDXEX 2.2 paso 6 — fail-closed: if the sort-temp hook
+          * refuses to transform, abort before touching the temp file. */
+         if( ! pSortHook( pSort->pTag->pIndex->pArea, pEnc, nSize, nOff, HB_TRUE ) )
+         {
+            hb_xfree( pEnc );
+            hb_errInternal( 9302, "hb_cdxSortWritePage: sort-temp hook refused write.", NULL, NULL );
+         }
+         if( hb_fileWriteAt( pSort->pTempFile, pEnc, nSize, nOff ) != nSize )
+         {
+            hb_xfree( pEnc );
+            hb_errInternal( 9302, "hb_cdxSortWritePage: Write error in temporary file.", NULL, NULL );
+         }
+         hb_xfree( pEnc );
+      }
+      else if( hb_fileWriteAt( pSort->pTempFile, pSort->pStartKey,
+                               nSize, nOff ) != nSize )
+         hb_errInternal( 9302, "hb_cdxSortWritePage: Write error in temporary file.", NULL, NULL );
+   }
    pSort->ulKeys = 0;
    pSort->ulCurPage++;
 }
@@ -9253,14 +9331,28 @@ static void hb_cdxSortGetPageKey( LPCDXSORTINFO pSort, HB_ULONG ulPage,
       if( hb_fileReadAt( pSort->pTempFile, pSort->pSwapPage[ ulPage ].pKeyPool,
                          nSize, pSort->pSwapPage[ ulPage ].nOffset ) != nSize )
          hb_errInternal( 9303, "hb_cdxSortGetPageKey: Read error from temporary file.", NULL, NULL );
+      /* #DBFCDXEX 2.2 — sort-temp read hook (paso 4). In-place decrypt
+       * driven by absolute temp-file position so partial reads of a
+       * previously written blob align with the original keystream.
+       * 2.2+ paso 4 (contexto por area): per-area snapshot inside HB_CDXEX TU. */
+      {
 #ifdef HB_CDXEX
-      /* DBFCDXEX: decrypt the slice just read; counter is driven by the
-       * absolute temp-file position, so partial reads of a previously
-       * written blob align with the original keystream.                    */
-      CDXEX_SORT_CRYPT( pSort->pTag->pIndex->pArea,
-                        pSort->pSwapPage[ ulPage ].pKeyPool,
-                        nSize, pSort->pSwapPage[ ulPage ].nOffset );
+         HB_CDX_SORT_HOOK pSortHook =
+            ( ( LPCDXEXAREA ) pSort->pTag->pIndex->pArea )->pCtxSortHook;
+#else
+         HB_CDX_SORT_HOOK pSortHook = hb_cdxSortHookGet();
 #endif
+         /* #DBFCDXEX 2.2 paso 6 — fail-closed sort-temp read: hook that
+          * refuses to decrypt must abort, otherwise we proceed to sort on
+          * cipherbytes and silently corrupt the merged key stream.      */
+         if( pSortHook != NULL &&
+             ! pSortHook( pSort->pTag->pIndex->pArea,
+                          pSort->pSwapPage[ ulPage ].pKeyPool,
+                          nSize,
+                          pSort->pSwapPage[ ulPage ].nOffset,
+                          HB_FALSE ) )
+            hb_errInternal( 9303, "hb_cdxSortGetPageKey: sort-temp hook refused read.", NULL, NULL );
+      }
       pSort->pSwapPage[ ulPage ].nOffset += nSize;
       pSort->pSwapPage[ ulPage ].ulKeyBuf = ulKeys;
       pSort->pSwapPage[ ulPage ].ulCurKey = 0;

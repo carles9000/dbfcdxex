@@ -1,9 +1,3 @@
-/* Pull the Harbour-level helpers into the executable from the
- * static library.  REQUEST at header level propagates to every
- * .prg that includes dbfcdxex.ch. */
-REQUEST __CdxexEvalUser
-REQUEST DBUSEAREAEX
-
 /*-----------------------------------------------------------
   File ......: dbfcdxex.ch
   Author.....: Charly 9000

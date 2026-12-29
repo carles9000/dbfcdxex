@@ -1,9 +1,6 @@
 ﻿# DBFCDXEX Samples
 
 Developer-facing samples that teach how to use the RDD.
-Internal benchmarks, acceptance tests and probes (`test_audit`,
-`rddtest`, `sample19`, `sample21`, `sample22`, `sample22b/c/d`) live
-under `tests/` and are not part of this list.
 
 All samples share the same base structure and password for samples 01-08.
 Each sample is self-contained and creates the data it needs.
@@ -12,6 +9,10 @@ Each sample is self-contained and creates the data it needs.
 - Windows MSVC64: `go_msvc64 sampleXX`
 - Windows MinGW64: `go_mingw64 sampleXX`
 - Linux/WSL: `./go_gcc.sh sampleXX`
+
+Samples 19 and 20 include a C glue (`sample19_glue.c`, `sample20_glue.c`)
+and need their own build script:
+- Windows MSVC64: `go_msvc64_usr sample19` / `go_msvc64_usr sample20`
 
 To pass arguments: on Windows build first (`go_msvc64 sampleXX`) then run `sampleXX.exe [args]`; on Linux `./go_gcc.sh sampleXX [args]`.
 
@@ -242,22 +243,43 @@ open).
 
 ---
 
-## sample20 - WITH AUDIT real-world (three sinks)
+## sample19 - DBFCDXEX 2.2 hook API: logging demo
 
-**Build & run:** `go_msvc64 sample20`
+**Build & run:** `go_msvc64_usr sample19`
 
-Showcase of the one-line `USE ... PASSWORD "..." WITH AUDIT bBlock`
-syntax (handled by `dbUseAreaEx`). A small `employees` table is run
-through the same business operations in three successive scenes,
-each wired to a different audit sink:
+Didactic showcase of the 2.2 public hook API. A companion C glue
+(`sample19_glue.c`) registers logging-only hooks on top of the
+shared DBFCDX I/O path: every CDX page I/O, every REINDEX sort-temp
+slice and (when DBFCDXEX is linked and active) every DBF record / FPT
+memo block appends one line to `sample19.log`. Scene 1 exercises
+the table with hooks active, Scene 2 uninstalls them and the log
+file stops growing.
 
-| Scene | Sink | Trigger | Where events land |
-|---|---|---|---|
-| 1 | DBF | `SALARY` only | encrypted `audit.dbf` (separate password) |
-| 2 | FILE | none (all fields) | plaintext TSV `audit.log` |
-| 3 | USER | all except `GETVALUE` | codeblock that prints an ALERT when `SALARY >= 100000` |
+Illustrates that the 2.2 hooks are a neutral observer surface:
+`DBFCDX` keeps working, DBFCDXEX crypto defaults keep working (the
+logging hook chains to the previous pointer), and an external module
+can tap I/O without owning the RDD. Companion to `tests/test_usrrdd_hooks.prg`.
 
-Illustrates the three-dimensional model (sink / table registration /
-session user) and makes the sink the only part of the code that
-changes between scenes. Leaves `sample20_data/` for inspection.
+---
+
+## sample20 - DBFCDXEX 2.2 hook API: toy stream-cipher
+
+**Build & run:** `go_msvc64_usr sample20`
+
+Companion to sample19 but the hook **transforms** the buffer instead of
+just observing it. Encrypts CDX index pages with a reduced-round
+ChaCha-like keystream (8 rounds, cyclic key derivation) and walks two
+scenes:
+
+1. Hooks ON: create + index a small table. On-disk `.cdx` is ciphertext;
+   SEEK via the index still works because the cipher is symmetric.
+2. Hooks OFF: raw-read the same 16 bytes — indistinguishable from random,
+   so plain DBFCDX cannot parse the index.
+
+The cipher is deliberately a **toy** (no authentication, no per-file
+salt, trivial key schedule); the real lib ships AES-CTR + PBKDF2 +
+canary. The point of the sample is to show that the hook surface
+alone is enough to plug *any* cipher in, with the RDD completely
+unaware. Also demonstrates the opposite direction of sample19:
+observing vs. transforming via the same API.
 

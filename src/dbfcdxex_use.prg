@@ -19,6 +19,14 @@
 
 #include "common.ch"
 
+/* Pull __CdxexEvalUser into the executable transitively through
+ * dbUseAreaEx.  The audit engine in cdxex_audit.c invokes it from C
+ * via hb_itemDoC("__CDXEXEVALUSER", ...), which the linker cannot
+ * see as a reference.  Any client that links dbUseAreaEx (either
+ * through the USE ... WITH AUDIT expansion in dbfcdxex.ch or by
+ * calling dbUseAreaEx() directly) also pulls this symbol. */
+REQUEST __CdxexEvalUser
+
 FUNCTION dbUseAreaEx( lNewArea, cRdd, cTable, cAlias, lShared, lReadOnly, ;
                       cCodepage, cPassword, lAudit, bAuditBlock, aIndexes )
 

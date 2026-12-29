@@ -1,0 +1,10 @@
+[CDX-PAGE ] WRITE ulPage=2560     nSize=512
+[CDX-PAGE ] WRITE ulPage=3072     nSize=512
+[CDX-PAGE ] WRITE ulPage=3584     nSize=512
+[CDX-PAGE ] WRITE ulPage=1024     nSize=512
+[CDX-PAGE ] WRITE ulPage=0        nSize=1024
+[CDX-PAGE ] WRITE ulPage=1536     nSize=1024
+[CDX-PAGE ] READ  ulPage=1536     nSize=1024
+[CDX-PAGE ] READ  ulPage=3584     nSize=512
+[CDX-PAGE ] READ  ulPage=2560     nSize=512
+[CDX-PAGE ] READ  ulPage=3072     nSize=512

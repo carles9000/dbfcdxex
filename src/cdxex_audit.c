@@ -36,6 +36,7 @@
 #include "hbstack.h"
 #include "hbset.h"
 #include "hbrdddbf.h"
+#include "hbdbfsession.h"  /* #DBFCDXEX 2.2 paso 5 — session identity hook */
 
 #include <ctype.h>
 #include <stdio.h>
@@ -195,9 +196,31 @@ static PHB_ITEM s_pSinkOpts = NULL;
  *     'lRead' => .F. | .T. } */
 static PHB_ITEM s_pTriggers = NULL;
 
-/* User session state */
-static PHB_ITEM s_pUser     = NULL;  /* string | codeblock | NIL */
-static PHB_ITEM s_pCargo    = NULL;  /* session-level cargo */
+/* User session state — per-thread (DBFCDXEX 2.2 paso 5 — B).  Each OS
+ * thread gets its own slot, so two threads can CDXEx_AuditUser() with
+ * different identities and each one's audited writes resolve to the
+ * right user.  Release callback frees the stored items at thread exit.
+ * NOTE: s_pUser / s_pCargo are now macros that pass through the TSD
+ * accessor so existing s_release(&...) / s_setItem(&...) call-sites
+ * (which take PHB_ITEM *) keep working unchanged.                      */
+typedef struct
+{
+   PHB_ITEM pUser;    /* string | codeblock | NIL  */
+   PHB_ITEM pCargo;   /* session-level cargo       */
+} CDXEX_SESS_TSD, * PCDXEX_SESS_TSD;
+
+static void s_sess_tsd_release( void * Cargo )
+{
+   PCDXEX_SESS_TSD p = ( PCDXEX_SESS_TSD ) Cargo;
+   if( p->pUser  ) hb_itemRelease( p->pUser  );
+   if( p->pCargo ) hb_itemRelease( p->pCargo );
+   p->pUser = p->pCargo = NULL;
+}
+
+static HB_TSD_NEW( s_sessTSD, sizeof( CDXEX_SESS_TSD ), NULL, s_sess_tsd_release );
+
+#define s_pUser    ( ( ( PCDXEX_SESS_TSD ) hb_stackGetTSD( &s_sessTSD ) )->pUser  )
+#define s_pCargo   ( ( ( PCDXEX_SESS_TSD ) hb_stackGetTSD( &s_sessTSD ) )->pCargo )
 
 static HB_BOOL s_fInit   = HB_FALSE;
 
@@ -670,13 +693,72 @@ static HB_BOOL s_eval_user_block( PHB_ITEM pBlock, PHB_ITEM pEvent,
    return fOk;
 }
 
+/* #DBFCDXEX 2.2 paso 5 — default session hook.  Replicates the pre-paso5
+ * inline resolver of s_pUser / s_pCargo (string or codeblock returning
+ * user/cargo hash or user string).  Installed into hb_dbfSessionHookSet
+ * from hb_cdxexRddInit via cdxex_audit_session_register_default.  A
+ * USRRDD may override by installing its own hook after RddInit (or by
+ * clearing it with NULL).                                                */
+static HB_BOOL hb_cdxexSessionHook( PHB_ITEM * ppUser, PHB_ITEM * ppCargo )
+{
+   PHB_ITEM pUserResolved  = NULL;
+   PHB_ITEM pCargoResolved = NULL;
+   HB_BOOL  fOk            = HB_TRUE;
+
+   if( s_pUser )
+   {
+      if( HB_IS_BLOCK( s_pUser ) || HB_IS_EVALITEM( s_pUser ) )
+      {
+         PHB_ITEM pRet = NULL;
+         if( s_eval_user_block( s_pUser, NULL, HB_FALSE, &pRet ) )
+         {
+            if( pRet && HB_IS_HASH( pRet ) )
+            {
+               PHB_ITEM pU = hb_hashGetCItemPtr( pRet, "user" );
+               PHB_ITEM pC = hb_hashGetCItemPtr( pRet, "cargo" );
+               if( pU )  pUserResolved  = hb_itemNew( pU );
+               if( pC )  pCargoResolved = hb_itemNew( pC );
+            }
+            else if( pRet && HB_IS_STRING( pRet ) )
+               pUserResolved = hb_itemNew( pRet );
+         }
+         else
+            fOk = HB_FALSE;
+         if( pRet )
+            hb_itemRelease( pRet );
+      }
+      else if( HB_IS_STRING( s_pUser ) )
+         pUserResolved = hb_itemNew( s_pUser );
+   }
+
+   if( ! pCargoResolved && s_pCargo )
+      pCargoResolved = hb_itemNew( s_pCargo );
+
+   if( ppUser )   *ppUser  = pUserResolved;
+   else if( pUserResolved ) hb_itemRelease( pUserResolved );
+
+   if( ppCargo )  *ppCargo = pCargoResolved;
+   else if( pCargoResolved ) hb_itemRelease( pCargoResolved );
+
+   return fOk;
+}
+
+/* #DBFCDXEX 2.2 paso 7 — expose the default resolver so hb_cdxexOpen /
+ * hb_cdxexCreate can bind it directly into the per-area snapshot.  No
+ * side effect on the global registry.                                   */
+HB_DBF_SESSION_HOOK cdxex_audit_default_session_hook( void )
+{
+   return hb_cdxexSessionHook;
+}
+
 /* Sprint 8 Fase A: called BEFORE the trigger loop so user/machine/cargo
  * are visible to the trigger codeblock.  Returns HB_FAILURE if the dynamic
  * CDXEx_AuditUser block raises or returns garbage, so s_audit_dispatch
  * can abort and the RDD hooks propagate the failure.  'cargo' from the
  * session only overrides event's cargo when the event does not carry one
  * (the trigger wins over session).                                      */
-static HB_ERRCODE s_event_fill_session( PHB_ITEM pEvent )
+static HB_ERRCODE s_event_fill_session( PHB_ITEM pEvent,
+                                         HB_DBF_SESSION_HOOK pSessHook )
 {
    HB_ERRCODE rc = HB_SUCCESS;
 
@@ -689,39 +771,19 @@ static HB_ERRCODE s_event_fill_session( PHB_ITEM pEvent )
       s_event_set_owned( pEvent, "machine", hb_itemPutC( NULL, szHost ) );
    }
 
-   /* user + cargo from session */
+   /* #DBFCDXEX 2.2 paso 5 — user + cargo via per-area session hook.  The
+    * caller captures the hook pointer at OPEN time from the global
+    * registry and passes it in; NULL = no session resolver (OPEN_DENIED
+    * before the area is attached, or no hook was ever registered).      */
    {
       PHB_ITEM pUserResolved  = NULL;
       PHB_ITEM pCargoResolved = NULL;
 
-      if( s_pUser )
+      if( pSessHook != NULL )
       {
-         if( HB_IS_BLOCK( s_pUser ) || HB_IS_EVALITEM( s_pUser ) )
-         {
-            PHB_ITEM pRet = NULL;
-            if( s_eval_user_block( s_pUser, NULL, HB_FALSE, &pRet ) )
-            {
-               if( pRet && HB_IS_HASH( pRet ) )
-               {
-                  PHB_ITEM pU = hb_hashGetCItemPtr( pRet, "user" );
-                  PHB_ITEM pC = hb_hashGetCItemPtr( pRet, "cargo" );
-                  if( pU )  pUserResolved  = hb_itemNew( pU );
-                  if( pC )  pCargoResolved = hb_itemNew( pC );
-               }
-               else if( pRet && HB_IS_STRING( pRet ) )
-                  pUserResolved = hb_itemNew( pRet );
-            }
-            else
-               rc = HB_FAILURE;
-            if( pRet )
-               hb_itemRelease( pRet );
-         }
-         else if( HB_IS_STRING( s_pUser ) )
-            pUserResolved = hb_itemNew( s_pUser );
+         if( ! pSessHook( &pUserResolved, &pCargoResolved ) )
+            rc = HB_FAILURE;
       }
-
-      if( ! pCargoResolved && s_pCargo )
-         pCargoResolved = hb_itemNew( s_pCargo );
 
       if( pUserResolved )
          s_event_set_owned( pEvent, "user", pUserResolved );
@@ -1728,7 +1790,8 @@ static HB_BOOL s_cmd_is_structural( const char * szCmd )
  *      else                     -> OR of blocks (NIL = always TRUE for PUTVALUE;
  *                                  for GETVALUE, lRead must be TRUE first),
  *   4. dispatches to the sink exactly once if any trigger matched.      */
-static HB_ERRCODE s_audit_dispatch( PHB_ITEM pEvent )
+static HB_ERRCODE s_audit_dispatch( PHB_ITEM pEvent,
+                                    HB_DBF_SESSION_HOOK pSessHook )
 {
    PHB_ITEM pTblIt;
    PHB_ITEM pCmdIt;
@@ -1778,7 +1841,7 @@ static HB_ERRCODE s_audit_dispatch( PHB_ITEM pEvent )
     * AuditUser block aborts the whole dispatch.                          */
    {
       PROF_START( t_se );
-      HB_ERRCODE rcSess = s_event_fill_session( pEvent );
+      HB_ERRCODE rcSess = s_event_fill_session( pEvent, pSessHook );
       PROF_STOP( PROF_SESSION, t_se );
       if( rcSess != HB_SUCCESS )
       {
@@ -1925,7 +1988,8 @@ HB_ERRCODE cdxex_audit_emit_c( const char * szTablePath,
                                const char * szField,
                                PHB_ITEM pOld,
                                PHB_ITEM pNew,
-                               PHB_ITEM pExtras )
+                               PHB_ITEM pExtras,
+                               HB_DBF_SESSION_HOOK pSessHook )
 {
    PHB_ITEM   pEvent;
    HB_ERRCODE rc;
@@ -1976,7 +2040,7 @@ HB_ERRCODE cdxex_audit_emit_c( const char * szTablePath,
       PROF_STOP( PROF_HASH_BUILD, t_hb );
    }
 
-   rc = s_audit_dispatch( pEvent );
+   rc = s_audit_dispatch( pEvent, pSessHook );
    hb_itemRelease( pEvent );
    PROF_STOP( PROF_TOTAL, t_total );
    /* Sprint 8 Fase D.2: surface codeblock reason for audit-triggered
@@ -2554,7 +2618,12 @@ HB_FUNC( CDXEX_AUDITEMIT )
       }
    }
 
-   rc = s_audit_dispatch( pEvent );
+   /* CDXEx_AuditEmit is not called from a work area, so use the DBFCDXEX
+    * default session resolver as a test-only fallback.  Production code
+    * goes through the RDD overrides which carry a per-area hook.  Paso 7
+    * stopped registering any DBFCDXEX hook on the global registry, so we
+    * can no longer read it back from there.                              */
+   rc = s_audit_dispatch( pEvent, cdxex_audit_default_session_hook() );
 
    hb_itemRelease( pEvent );
 

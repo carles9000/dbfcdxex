@@ -2,6 +2,112 @@
 
 All notable changes to DBFCDXEX are documented in this file.
 
+## 2.2 — 2026-12-28
+
+Hooks release.  The I/O paths that DBFCDXEX overrides in DBFCDX now
+flow through a set of process-global function-pointer hooks declared
+in `src/hb*.h`.  With every hook pointer at `NULL` (the upstream
+default), behavior and performance match stock DBFCDX exactly.  When
+DBFCDXEX registers its implementations at RDD init, the same code
+paths encrypt / audit / resolve session identity as before.
+
+The goal of this release is twofold:
+
+1. **Preserve the current integration.**  Clients of DBFCDXEX see no
+   API change and no behavioral change.  The on-disk format is
+   unchanged — a `.cdx` / `.dbf` / `.fpt` written by 2.0 or 2.1 is
+   byte-for-byte compatible with 2.2 and vice versa.
+2. **Open the door to external consumers.**  A USRRDD (or any other
+   module in the process) can now register its own encryption,
+   auditing or session-identity hook on top of plain DBFCDX, without
+   inheriting from DBFCDXEX.  See `tests/test_usrrdd_hooks.prg` and
+   `samples/sample19.prg` for working examples, and `doc/hooks/` for
+   the bench + guarantees comparison.
+
+The medium-term plan (recorded under `doc/hooks/`) is to propose the
+page + sort hook call-sites to upstream Harbour.  If accepted, a
+future 2.3 will drop the textual copy of `dbfcdx1.c` from this repo;
+if not, 2.2 stays as the reference implementation.  The fork is
+neutral either way: with NULL hook the overhead is zero.
+
+### Added
+- **Five process-global hooks**, each in its own `src/hb*.h`/`.c` pair,
+  so an external module can `#include` one header without pulling in
+  the rest of DBFCDXEX:
+  - `hbcdxhook.{h,c}` — CDX page hook (read / write of index pages).
+  - `hbdbfhook.{h,c}`  — DBF record + FPT memo block hook.
+  - `hbcdxsort.{h,c}`  — REINDEX sort-temp hook (position-indexed).
+  - `hbdbfsession.{h,c}` — session identity hook
+    (`user` / `cargo` resolution for audit events).
+  - `cdxex_audit` now exposes
+    `cdxex_audit_session_register_default()` which registers the
+    DBFCDXEX default session resolver against `hbdbfsession`.
+- **`tests/test_usrrdd_hooks.prg` + `test_usrrdd_glue.c`** — smoke
+  test driving plain `DBFCDX` with external XOR hooks (page + sort)
+  registered through the new API.  Nine asserts: hook counter > 0,
+  SEEK through the XOR layer, raw byte 0 of `.cdx` ≠ 0 with hooks
+  installed, raw byte 0 == 0 after uninstall.  Integrated into
+  `test_all` as subset `usrrdd`.
+- **`tests/test_bench_hooks.prg`** — standalone microbench (not part
+  of `test_all`).  50 000 records × 3 reps median across three modes:
+  `DBFCDX plain`, `DBFCDXEX integrated`, `DBFCDX + external hooks`.
+  Feeds the comparative table under `doc/hooks/`.
+- **`samples/sample19.prg` + `sample19_glue.c`** — didactic external
+  consumer of the 2.2 hook API, modeled after
+  `harbour/core/tests/usrrdd/exlog.prg`.  Installs logging-only hooks
+  (no crypto) that write one line per CDX page / sort slice / DBF
+  record / FPT block to `sample19.log` while chaining to the previous
+  hook so DBFCDXEX crypto defaults keep working if linked.
+
+### Changed
+- **`src/dbfcdx1.c`** — the inline `#ifdef HB_CDXEX` encryption blocks
+  that lived in the CDX page read/write paths and in
+  `hb_cdxSortGetPageKey` have been replaced by a single call-site each
+  that dispatches through the page hook / sort hook.  When no hook is
+  registered, the call-site is a null-pointer check + taken branch
+  (nanoseconds).  Paso 7 bench confirms the create+append and scan
+  columns move within noise between `DBFCDX plain` and
+  `DBFCDX + hooks` when the hook is doing no cryptographic work.
+- **`src/dbfcdxex1.c`** — `hb_cdxexRddInit` registers the four
+  encryption hooks + the default session hook at module load, so the
+  behavior of a DBFCDXEX-linked binary is unchanged.  The DBF record
+  and FPT memo overrides already lived here and call
+  `hb_dbfDataHookGet()` internally, keeping the single-source-of-
+  truth property while allowing an external module to substitute its
+  own implementation.
+- **`src/cdxex_audit.c`** — the user/cargo resolution formerly inlined
+  in `s_event_fill_session` is now in `hb_cdxexSessionHook`, which
+  acts as the default implementation of the new session hook.  The
+  event-fill path calls `hb_dbfSessionHookGet()`; an external USRRDD
+  can replace the hook to feed its own identity source.
+- **`src/dbfcdxex.hbp`** — adds the four new `.c` sources.
+
+### Fixed
+- **`PACK` on an encrypted table left records cleartext on disk.**
+  Phase 3 of `hb_cdxexPack` (`src/dbfcdxex1.c:2029-2039`) ran its
+  re-encrypt loop with `fOnDiskEncrypted` still cleared from Phase 2
+  (set to `FALSE` so `SUPER_PACK` would not re-encrypt during the
+  compact).  `hb_cdxexDbfDataHook` short-circuits when the flag is
+  off, so records got written in clear while the header was
+  subsequently stamped with the encrypted marker — close+reopen then
+  "decrypted" plaintext and returned garbage.  Fix: hoist
+  `pEx->fOnDiskEncrypted = HB_TRUE` to before the loop.  Loop uses
+  direct `hb_fileReadAt/WriteAt`, so no `SUPER` callback fires and
+  flipping the flag here is safe.  `samples/sample12.prg`
+  ("PACK leaves data readable") now 8/8; `test_all` 178/178.
+
+### Compatibility
+- **On-disk format**: unchanged (both 0x01 PBKDF2-SHA1 and 0x02
+  PBKDF2-SHA256).  `samples.test/audit.cdx` from 2.1 reads under 2.2
+  byte-for-byte.
+- **Public API**: no change.  `CDXEx_*`, `DbfcdxexSetup` alias,
+  `dbUseAreaEx`, and the `.ch` `USE` rule all keep the 2.1 signatures.
+- **ABI for linked clients**: no change.  Hook pointers default to
+  NULL, and `hb_cdxexRddInit` restores the 2.1 behavior on load.
+
+### Documentation
+- Full plan + per-step notes + executive summary under `doc/hooks/`.
+
 ## 2.1 — 2026-12-27
 
 Point release addressing three bugs observed on Windows/BCC. They
@@ -80,9 +186,9 @@ pass over the samples to align them with the new name.
   `HB_FUNC_EXEC( CDXEX_SETUP )`, so pre-compiled client code keeps
   working unchanged. New code should use `CDXEx_Setup()`.
 - **Samples / tests / docs adapted.** All 74 call sites across
-  `src/`, `samples/`, `tests/`, `docs/`, `_instinct/`, `blog.md`,
-  `blog2.md`, `readme.md` and `CHANGELOG.md` rewritten to the new
-  name via a word-boundary regex replace.
+  `src/`, `samples/`, `tests/`, `docs/`, `blog.md`, `blog2.md`,
+  `readme.md` and `CHANGELOG.md` rewritten to the new name via a
+  word-boundary regex replace.
 
 ## 2.0 — 2026-12-22
 

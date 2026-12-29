@@ -7,6 +7,10 @@
 -hblib
 -olib/${hb_compiler}/dbfcdxex
 
+src/hbcdxhook.c
+src/hbdbfhook.c
+src/hbcdxsort.c
+src/hbdbfsession.c
 src/dbfcdx1.c
 src/dbfcdxex1.c
 src/cdxex_audit.c

@@ -1,9 +1,11 @@
 ﻿# DBFCDXEX - Manual
 
-Verified against DBFCDXEX 2.0 (`CDXEX_Version() == "2.0"`). Includes
+Verified against DBFCDXEX 2.2 (`CDXEX_Version() == "2.2"`). Includes
 the `flush_every` throughput opt-in and the inline `OLD`/`NEW`/`CARGO`
-(`C254`) + memo overflow (`EXTRA`) layout of the audit DBF. Acceptance
-suite: `tests/test_audit.prg`, 122/122.
+(`C254`) + memo overflow (`EXTRA`) layout of the audit DBF. 2.2 adds
+the public **Hook API** over the shared DBFCDX I/O surface — see the
+dedicated chapter at the end of this manual. Acceptance suite:
+`tests/test_audit.prg`, 122/122.
 
 ## Table of contents
 
@@ -29,6 +31,7 @@ suite: `tests/test_audit.prg`, 122/122.
 - [Sink failures](#sink-failures)
 - [Security and known limits](#security-and-known-limits)
 - [Complete recipe, start to finish](#complete-recipe-start-to-finish)
+- [Hook API (2.2)](#hook-api-22) — observe or transform I/O without owning the RDD
 
 ## At a glance
 
@@ -199,7 +202,7 @@ CDXEx_InitAudit()        // resume without re-registering
 | `CDXEx_IsEncrypted( [cAlias] )` | Returns `.T.` if the active work area (or the given alias) is currently open and encrypted; queries the in-memory state, no disk read. |
 | `CDXEX_Check( cFile [, nLevel] [, cPassword] )` | Structural or crypto integrity check; returns a result hash. |
 | `CDXEX_Info()` | Returns a diagnostic string: engine, key state, record count, version. |
-| `CDXEX_Version()` | Returns the library version string (e.g. `"2.0"`). |
+| `CDXEX_Version()` | Returns the library version string (e.g. `"2.2"`). |
 | `CDXEx_InitAudit()` | Enables auditing to `audit.dbf` (default sink). |
 | `CDXEx_InitAudit( .T. )` | Same as no arguments. |
 | `CDXEx_InitAudit( .F. )` | Disables auditing; registered triggers are kept. |
@@ -406,7 +409,7 @@ CDXEx_InitAudit( "DBF", "data\audit.dbf", ;
 - Measured on `tests/test_bench_audit_flush` (10,000 scalar `PUTVALUE` events, Windows
   AES-256): with the Fase 2 inline schema, `flush_every => 100` drops
   elapsed from ~12 s (default per-event flush) to **1.55 s**, 143
-  µs/evt. 8.3× faster than the 2.0 default.
+  µs/evt. 8.3× faster than the per-event flush default.
 
 **Concession.** With `N > 1` a `kill -9` or power cut can lose up to
 `N - 1` already-emitted events: they were serialized and `SELF_PUTVALUE`-d
@@ -1020,3 +1023,55 @@ PROCEDURE Main()
 
 RETURN
 ```
+
+## Hook API (2.2)
+
+2.2 exposes a public **C hook surface** over the I/O path that both
+DBFCDX (stock Harbour) and DBFCDXEX share. A hook is a process-global
+function pointer; when non-NULL it is called on every relevant buffer
+just before it reaches the stock RDD. A hook may observe the bytes
+(logging, metrics) or transform them in place (encryption, compression).
+When NULL the overhead is zero — the branch disappears.
+
+**Five public hooks** are published in `src/dbfcdxex.h`:
+
+| Hook              | Fires on                                   |
+|-------------------|--------------------------------------------|
+| `hbcdxhook`       | every CDX page read/write                  |
+| `hbcdxsort`       | REINDEX temp-sort slices                   |
+| `hbdbfhook`       | every DBF record read/write (DBFCDXEX)     |
+| `hbdbfmemohook`   | every FPT memo block read/write (DBFCDXEX) |
+| `hbdbfsession`    | per-session register/unregister callback   |
+
+The DBF/FPT hooks fire from DBFCDXEX overrides only (the DBFCDX path
+that opens via `USE ... VIA "DBFCDX"` keeps records cleartext on
+disk — DBFCDXEX wires the record and memo entry points directly).
+The CDX page hook and the sort-temp hook fire from the shared DBFCDX
+code, so a pure-DBFCDX client can plug in a cipher on the index
+without pulling DBFCDXEX in.
+
+**Chaining.** A module that installs a hook saves the previous pointer
+and calls it from its own body, so hooks compose. Uninstalling restores
+the saved pointer. DBFCDXEX itself uses this to layer AES-256-CTR on
+top of whatever is already installed.
+
+**Learn by example.**
+
+- `samples/sample19.prg` + `sample19_glue.c` — logging-only hooks on
+  CDX page, REINDEX sort, DBF and FPT. Writes one line per I/O to
+  `sample19.log`. Build with `go_msvc64_usr sample19`.
+- `samples/sample20.prg` + `sample20_glue.c` — a toy stream cipher
+  (reduced-round ChaCha-like) that encrypts CDX pages via the hook
+  alone. Illustrates that the hook surface is enough to plug *any*
+  cipher in without touching the RDD. Build with
+  `go_msvc64_usr sample20`.
+- `tests/test_usrrdd_hooks.prg` — regression that chains logging on
+  top of DBFCDXEX crypto.
+
+**Scope and limits.** The hook surface covers the write path and the
+steady-state read path. A few code paths DBFCDX uses to *open* a CDX
+read header bytes through I/O entry points that bypass the page
+hook; a production cipher that must round-trip a reopened `.cdx`
+needs those paths wired too (DBFCDXEX does this in `dbfcdxex1.c`).
+sample20 stops at the write path on purpose and is clear about it
+in its header.
